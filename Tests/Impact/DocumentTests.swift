@@ -89,6 +89,7 @@ enum DocumentTests {
         runPasteboardTests(testRunner: testRunner)
         runCoordinatorTests(testRunner: testRunner)
         runAppDelegateTests(testRunner: testRunner)
+        runHelperTests(testRunner: testRunner)
     }
 
     // MARK: - Layers, selection, copy/paste
@@ -617,6 +618,140 @@ enum DocumentTests {
             delegate.promptWindow = { nil }
             delegate.showDoubleCmdQPrompt()
             assert(pills() == 1, "No window: no prompt anywhere")
+        }
+    }
+
+    // MARK: - Extracted helpers
+
+    @MainActor
+    private static func runHelperTests(testRunner: (String, () throws -> Void) -> Void) {
+        testRunner("Document - zLift Raises Copies Only When Below The Top") {
+            let low = RectangleLayer(rect: CGRect(x: 0, y: 0, width: 10, height: 10), zIndex: 2)
+            let high = RectangleLayer(rect: CGRect(x: 0, y: 0, width: 10, height: 10), zIndex: 3)
+            assert(EditorDocument.zLift(for: [], toReach: 5) == 0, "No copies: no lift")
+            assert(EditorDocument.zLift(for: [high, low], toReach: 5) == 3, "The lowest copy reaches the top")
+            assert(EditorDocument.zLift(for: [high], toReach: 3) == 0, "Already at the top")
+            assert(EditorDocument.zLift(for: [high], toReach: 1) == 0, "Above the top: never lowered")
+        }
+
+        testRunner("Document - Crop Rect Is Clipped, Snapped To Whole Pixels And Rejected When Too Small") {
+            let doc = EditorDocument(image: solidImage(400, 300))
+            assert(doc.normalizedCropRect(CGRect(x: 500, y: 500, width: 10, height: 10)) == nil, "Outside the canvas")
+            assert(doc.normalizedCropRect(CGRect(x: 110.7, y: 45, width: -100.3, height: -50)) == CGRect(x: 10, y: 0, width: 101, height: 45),
+                   "Standardized, clipped and snapped, got \(String(describing: doc.normalizedCropRect(CGRect(x: 110.7, y: 45, width: -100.3, height: -50))))")
+            assert(doc.normalizedCropRect(CGRect(x: 0, y: 0, width: 3, height: 100)) == nil, "Too narrow")
+            assert(doc.normalizedCropRect(CGRect(x: 0, y: 0, width: 100, height: 3)) == nil, "Too short")
+
+            // A canvas ending mid-pixel: edges snap inwards, never past it
+            let canvas = CGRect(x: 10.4, y: 0, width: 90, height: 50.5)
+            assert(EditorDocument.snappedCropRect(canvas, in: canvas) == CGRect(x: 11, y: 0, width: 89, height: 50),
+                   "Got \(String(describing: EditorDocument.snappedCropRect(canvas, in: canvas)))")
+            let huge = CGRect(x: 0, y: 0, width: 40_000, height: 10)
+            assert(EditorDocument.snappedCropRect(huge, in: huge)?.width == EditorDocument.maxImageDimension, "Oversized crops are clamped")
+        }
+
+        testRunner("Document - coversWholePixel Needs A Non-Empty Region") {
+            assert(!EditorDocument.coversWholePixel(.null), "Null region")
+            assert(!EditorDocument.coversWholePixel(CGRect(x: 0, y: 0, width: 0, height: 5)), "No width")
+            assert(!EditorDocument.coversWholePixel(CGRect(x: 0, y: 0, width: 5, height: 0)), "No height")
+            assert(EditorDocument.coversWholePixel(CGRect(x: 3, y: 4, width: 1, height: 1)), "One pixel")
+        }
+
+        testRunner("Coordinator - Extracted Helpers: Dock Restore, Rejection, Dialog Result, Alert Guard") {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 50, height: 50), styleMask: [.titled, .miniaturizable],
+                                  backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            ImpactAppCoordinator.restoreFromDock(window)
+            assert(!window.isMiniaturized && !window.isVisible, "A window not in the Dock is left alone")
+
+            let text = CGImageSourceCreateWithData(Data("not an image".utf8) as CFData, nil)!
+            if case .failed = ImpactAppCoordinator.rejection(of: text) {} else { assertionFailure("No image in the data: failed") }
+            if case .failed = ImpactAppCoordinator.decodeImage(from: text) {} else { assertionFailure("Unreadable data does not decode") }
+            let pngData = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(pngData as CFMutableData, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, grayImage(1, ImpactAppCoordinator.maxDecodeDimension + 1), nil)
+            _ = CGImageDestinationFinalize(dest)
+            let big = CGImageSourceCreateWithData(pngData as CFData, nil)!
+            if case .tooLarge = ImpactAppCoordinator.rejection(of: big) {} else { assertionFailure("An image too large to open") }
+            if case .tooLarge = ImpactAppCoordinator.decodeImage(from: big) {} else { assertionFailure("Oversized header refused") }
+
+            let url = URL(fileURLWithPath: "/tmp/chosen.png")
+            assert(ImpactAppCoordinator.chosenURL(.OK, url: url) == url, "Confirmed: the chosen file")
+            assert(ImpactAppCoordinator.chosenURL(.cancel, url: url) == nil, "Cancelled: nothing")
+
+            // Under the test runner no app runs: the alert returns before activating or going modal
+            if !NSApp.isRunning {
+                withQuietCoordinator { coordinator in
+                    var activations = 0
+                    coordinator.activate = { activations += 1 }
+                    coordinator.runOversizedAlert(for: url)
+                    assert(activations == 0, "No alert without a running app")
+                }
+            }
+        }
+
+        testRunner("AppDelegate - Extracted Helpers: Launch Paths, Open Editors, Key Monitor") {
+            assert(ImpactAppDelegate.fileFlagPath(in: ["Impact", "--file", "/a.png"]) == "/a.png")
+            assert(ImpactAppDelegate.fileFlagPath(in: ["Impact", "--file"]) == nil, "No path after the flag")
+            assert(ImpactAppDelegate.fileFlagPath(in: ["Impact", "/a.png"]) == nil, "No flag")
+            assert(ImpactAppDelegate.barePath(in: ["Impact", "/b.png"]) == "/b.png")
+            assert(ImpactAppDelegate.barePath(in: ["Impact", "-flag"]) == nil, "Flags are not paths")
+            assert(ImpactAppDelegate.barePath(in: ["Impact"]) == nil, "No arguments")
+            assert(ImpactAppDelegate.launchAction(for: ["Impact", "/c.png", "--file", "/d.png"]) == .openFile("/d.png"), "--file wins over a bare path")
+
+            let plain = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 50, height: 50), styleMask: [.titled], backing: .buffered, defer: true)
+            plain.isReleasedWhenClosed = false
+            assert(!ImpactAppDelegate.isOnScreenOrInDock(plain), "A hidden window is neither on screen nor in the Dock")
+            withQuietCoordinator { coordinator in
+                coordinator.showEmptyEditor()
+                guard let panel = coordinator.activePanel else {
+                    assertionFailure("An editor exists")
+                    return
+                }
+                assert(ImpactAppDelegate.openEditorPanels(in: [plain, panel]).isEmpty, "Hidden editors and plain windows are not closed")
+            }
+
+            let delegate = ImpactAppDelegate()
+            var quits = 0
+            delegate.terminate = { quits += 1 }
+            delegate.promptWindow = { nil }
+            let cmdQ = keyEvent("q", 12, .command)
+            assert(ImpactAppDelegate.monitoredKeyDown(cmdQ, delegate: nil, at: 10) === cmdQ, "No delegate: the event passes on")
+            assert(ImpactAppDelegate.monitoredKeyDown(cmdQ, delegate: delegate, at: 10) == nil, "The delegate consumes Cmd+Q")
+            assert(ImpactAppDelegate.monitoredKeyDown(cmdQ, delegate: delegate, at: 10.5) == nil && quits == 1, "A second press quits")
+            let typing = keyEvent("a", 0, [])
+            assert(ImpactAppDelegate.monitoredKeyDown(typing, delegate: delegate, at: 20) === typing, "Typing passes through")
+        }
+
+        testRunner("Pasteboard - write Promises PNG And TIFF, Or Encodes Right Away While Quitting") {
+            let pb = NSPasteboard(name: NSPasteboard.Name("ImpactDocumentTests.\(UUID().uuidString)"))
+            defer {
+                pb.clearContents()
+                pb.releaseGlobally()
+            }
+            var renders = 0
+            LazyImagePasteboard.write(to: pb) { renders += 1; return solidImage(6, 4) }
+            assert(renders == 0, "Nothing renders before a paste")
+            let types = pb.pasteboardItems?.first?.types ?? []
+            assert(types.contains(.png) && types.contains(.tiff), "PNG and TIFF promised, got \(types)")
+            assert(pb.data(forType: .png).flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 6, "The promise renders the image")
+            assert(renders == 1, "Rendered on the paste")
+
+            let given = Data([9, 8, 7])
+            LazyImagePasteboard.write(pngData: given, to: pb) { solidImage(2, 2) }
+            assert(pb.data(forType: .png) == given, "Encoded PNG goes on the pasteboard as is")
+            assert(pb.pasteboardItems?.first?.types.contains(.tiff) == true, "TIFF is still promised")
+
+            let item = LazyImagePasteboard.promisedItem(LazyImagePasteboard(makeImage: { nil }, pngData: nil), pngData: nil)
+            assert(item.types.contains(.png) && item.types.contains(.tiff), "Both types promised without PNG data")
+
+            LazyImagePasteboard.isTerminating = true
+            defer { LazyImagePasteboard.isTerminating = false }
+            LazyImagePasteboard.write(to: pb) { solidImage(5, 3) }
+            assert(pb.pasteboardItems?.first?.types == [.png], "While quitting only real PNG data is written")
+            assert(pb.data(forType: .png).flatMap { NSBitmapImageRep(data: $0) }?.pixelsHigh == 3, "PNG holds the image")
+            LazyImagePasteboard.write(to: pb) { nil }
+            assert(pb.data(forType: .png) == nil, "No image while quitting: the pasteboard is just cleared")
         }
     }
 }

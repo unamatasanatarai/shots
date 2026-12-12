@@ -64,8 +64,13 @@ public final class ImpactAppCoordinator {
     /// The window that is still open (restored from the Dock if minimized), or nil when a new one is needed
     private func reusablePanel() -> EditorPanel? {
         guard let existing = activePanel, isPanelShowing(existing) else { return nil }
-        if existing.isMiniaturized { existing.deminiaturize(nil) }
+        Self.restoreFromDock(existing)
         return existing
+    }
+
+    /// Deminiaturizes `panel` when it sits in the Dock
+    static func restoreFromDock(_ panel: NSWindow) {
+        if panel.isMiniaturized { panel.deminiaturize(nil) }
     }
 
     /// Makes `panel` the active editor; closing it clears that and quits Impact when nothing else is open
@@ -155,12 +160,20 @@ public final class ImpactAppCoordinator {
     /// Decodes the first image of the file, up front (a lazily decoded image would decode during the first paint)
     static func decodeImage(at url: URL) -> DecodedImage {
         guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil) else { return .failed }
-        guard isDecodeSizeAcceptable(imageSource) else {
-            return CGImageSourceGetCount(imageSource) > 0 ? .tooLarge : .failed
-        }
+        return decodeImage(from: imageSource)
+    }
+
+    /// Decodes the first image of `imageSource` when its header declares an acceptable size
+    static func decodeImage(from imageSource: CGImageSource) -> DecodedImage {
+        guard isDecodeSizeAcceptable(imageSource) else { return rejection(of: imageSource) }
         let decodeOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         guard let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, decodeOptions) else { return .failed }
         return .image(cgImage)
+    }
+
+    /// An image whose size is unacceptable or unknown: too large when the file holds an image at all
+    static func rejection(of imageSource: CGImageSource) -> DecodedImage {
+        CGImageSourceGetCount(imageSource) > 0 ? .tooLarge : .failed
     }
 
     /// Why an oversized image did not open
@@ -170,7 +183,7 @@ public final class ImpactAppCoordinator {
     }
 
     /// Modal warning (not under the test runner, where no app runs)
-    private func runOversizedAlert(for url: URL) {
+    func runOversizedAlert(for url: URL) {
         guard NSApp.isRunning else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -233,15 +246,25 @@ public final class ImpactAppCoordinator {
 
     /// Modal open dialog
     private func runOpenPanel() -> URL? {
+        let openPanel = Self.makeOpenPanel()
+        activate()
+        return Self.chosenURL(openPanel.runModal(), url: openPanel.url)
+    }
+
+    /// The open dialog: one image file of an openable type
+    static func makeOpenPanel() -> NSOpenPanel {
         let openPanel = NSOpenPanel()
         openPanel.canChooseFiles = true
         openPanel.canChooseDirectories = false
         openPanel.allowsMultipleSelection = false
-        openPanel.allowedContentTypes = Self.openableContentTypes
+        openPanel.allowedContentTypes = openableContentTypes
         openPanel.prompt = "Open in Impact"
+        return openPanel
+    }
 
-        activate()
-        return openPanel.runModal() == .OK ? openPanel.url : nil
+    /// The dialog's file when it was confirmed, nil when cancelled
+    static func chosenURL(_ response: NSApplication.ModalResponse, url: URL?) -> URL? {
+        response == .OK ? url : nil
     }
 
     /// Closes the editor now when called on the main thread (callers see it closed on return), else on the main queue
