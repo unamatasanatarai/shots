@@ -200,25 +200,30 @@ public final class EditorDocument {
         saveSnapshot()
         isModified = true
         for id in selectedLayerIDs {
-            if let spotlight = layers.first(where: { $0.id == id }) as? FilterLayer, spotlight.filterMode == .spotlight {
-                if spotlight.rects.count > 1, let idx = spotlight.selectedRectIndex, idx < spotlight.rects.count {
-                    spotlight.rects.remove(at: idx)
-                    spotlight.selectedRectIndex = max(0, spotlight.rects.count - 1)
-                    continue
-                }
-            }
+            // Delete on a spotlight with several rectangles takes only its selected one
+            if let spotlight = spotlightWithSeveralRects(id: id), removeSelectedRect(of: spotlight) { continue }
             layers.removeAll { $0.id == id }
         }
         // When the last spotlight rectangle is removed, the overlay disappears
-        layers.removeAll { layer in
-            if let filter = layer as? FilterLayer, filter.filterMode == .spotlight {
-                return filter.rects.isEmpty
-            }
-            return false
-        }
+        cleanupEmptySpotlight()
         selectedLayerIDs.removeAll()
         computeElasticBounds()
         onNeedsDisplay?()
+    }
+
+    /// The spotlight overlay with this id when it has more than one rectangle
+    private func spotlightWithSeveralRects(id: UUID) -> FilterLayer? {
+        guard let spotlight = layers.first(where: { $0.id == id }) as? FilterLayer, spotlight.filterMode == .spotlight,
+              spotlight.rects.count > 1 else { return nil }
+        return spotlight
+    }
+
+    /// Removes the spotlight's selected rectangle; false when none is selected
+    private func removeSelectedRect(of spotlight: FilterLayer) -> Bool {
+        guard let idx = spotlight.selectedRectIndex, idx < spotlight.rects.count else { return false }
+        spotlight.rects.remove(at: idx)
+        spotlight.selectedRectIndex = max(0, spotlight.rects.count - 1)
+        return true
     }
 
     public func selectLayer(_ layer: AnnotationLayer) {
@@ -336,56 +341,64 @@ public final class EditorDocument {
 
         let copies = sources.map { $0.clone(withID: UUID()) }
         for copy in copies {
-            if let filter = copy as? FilterLayer {
-                // FilterLayer.move(by:) shifts only its selected rectangle; copies move as a whole
-                filter.rects = filter.rects.map { $0.offsetBy(dx: offset.x, dy: offset.y) }
-                filter.detectedTextRects = filter.detectedTextRects.map { $0.offsetBy(dx: offset.x, dy: offset.y) }
-            } else {
-                copy.move(by: offset)
-            }
+            Self.shiftCopy(copy, by: offset)
         }
+        liftAboveExistingVectors(copies)
+        renumberCopiedCounters(copies)
+        let newSelection = Set(copies.map { insertCopy($0) })
 
-        // Vector layers draw sorted by zIndex with ties in array order: lift the copies to the top z-order
-        let isVector: (AnnotationLayer) -> Bool = { !($0 is FilterLayer) }
-        let topZ = layers.filter(isVector).map { $0.zIndex }.max() ?? 0
-        if let lowestCopyZ = copies.filter(isVector).map({ $0.zIndex }).min(), lowestCopyZ < topZ {
-            for copy in copies where isVector(copy) {
-                copy.zIndex += topZ - lowestCopyZ
-            }
+        selectedLayerIDs = newSelection
+        isModified = true
+        computeElasticBounds()
+        onNeedsDisplay?()
+    }
+
+    /// Moves a copy by `offset`. FilterLayer.move(by:) shifts only its selected rectangle; copies move as a whole
+    static func shiftCopy(_ copy: AnnotationLayer, by offset: CGPoint) {
+        guard let filter = copy as? FilterLayer else {
+            copy.move(by: offset)
+            return
         }
+        filter.rects = filter.rects.map { $0.offsetBy(dx: offset.x, dy: offset.y) }
+        filter.detectedTextRects = filter.detectedTextRects.map { $0.offsetBy(dx: offset.x, dy: offset.y) }
+    }
 
-        // Counters continue after the highest one on this canvas, numbered in their original order
+    /// Vector layers draw sorted by zIndex with ties in array order: lifts the vector copies to the top z-order
+    /// (keeping their relative order)
+    private func liftAboveExistingVectors(_ copies: [AnnotationLayer]) {
+        let vectorCopies = copies.filter { !($0 is FilterLayer) }
+        let topZ = layers.filter { !($0 is FilterLayer) }.map { $0.zIndex }.max() ?? 0
+        guard let lowestCopyZ = vectorCopies.map({ $0.zIndex }).min(), lowestCopyZ < topZ else { return }
+        for copy in vectorCopies {
+            copy.zIndex += topZ - lowestCopyZ
+        }
+    }
+
+    /// Counters continue after the highest one on this canvas, numbered in their original order
+    private func renumberCopiedCounters(_ copies: [AnnotationLayer]) {
         var nextValue = (layers.compactMap { ($0 as? CounterLayer)?.value }.max() ?? 0) + 1
         let counters = copies.compactMap { $0 as? CounterLayer }
         for counter in counters.sorted(by: { $0.value < $1.value }) {
             counter.value = nextValue
             nextValue += 1
         }
+    }
 
-        var newSelection: Set<UUID> = []
-        for copy in copies {
-            let spotlightIndex = layers.firstIndex { ($0 as? FilterLayer)?.filterMode == .spotlight }
-            if let filter = copy as? FilterLayer, filter.filterMode == .spotlight,
-               let index = spotlightIndex, let existing = layers[index] as? FilterLayer {
-                // A canvas keeps a single spotlight overlay: pasted rectangles join it
-                existing.rects += filter.rects
-                existing.selectedRectIndex = existing.rects.count - 1
-                newSelection.insert(existing.id)
-                continue
-            }
-            if let filter = copy as? FilterLayer, filter.filterMode != .spotlight, let index = spotlightIndex {
-                // Blur areas must always be UNDER spotlight's overlay in layer hierarchy
-                layers.insert(filter, at: index)
-            } else {
-                layers.append(copy)
-            }
-            newSelection.insert(copy.id)
+    /// Adds one copy to the stack and returns the id to select: blur areas go under the spotlight overlay,
+    /// and a canvas keeps a single spotlight overlay, so pasted spotlight rectangles join the existing one
+    private func insertCopy(_ copy: AnnotationLayer) -> UUID {
+        guard let filter = copy as? FilterLayer,
+              let index = layers.firstIndex(where: { ($0 as? FilterLayer)?.filterMode == .spotlight }) else {
+            layers.append(copy)
+            return copy.id
         }
-
-        selectedLayerIDs = newSelection
-        isModified = true
-        computeElasticBounds()
-        onNeedsDisplay?()
+        guard filter.filterMode == .spotlight, let existing = layers[index] as? FilterLayer else {
+            layers.insert(filter, at: index)
+            return filter.id
+        }
+        existing.rects += filter.rects
+        existing.selectedRectIndex = existing.rects.count - 1
+        return existing.id
     }
 
     // MARK: - Undo / Redo
@@ -504,22 +517,7 @@ public final class EditorDocument {
 
         let shift = CGPoint(x: -frame.minX, y: -frame.minY)
         layers.removeAll { layer in
-            if let filter = layer as? FilterLayer {
-                // A spotlight's border is centered on its rect: trim it inside the frame so the border stays whole
-                let limit = filter.filterMode == .spotlight ? frame.insetBy(dx: filter.strokeWidth / 2.0, dy: filter.strokeWidth / 2.0) : frame
-                filter.rects = filter.rects.compactMap { r in
-                    let kept = r.standardized.intersection(limit)
-                    return kept.isNull || kept.width < 1 || kept.height < 1 ? nil : kept.offsetBy(dx: shift.x, dy: shift.y)
-                }
-                filter.detectedTextRects = filter.detectedTextRects.compactMap { r in
-                    let kept = r.intersection(frame)
-                    return kept.isNull ? nil : kept.offsetBy(dx: shift.x, dy: shift.y)
-                }
-                if let idx = filter.selectedRectIndex, idx >= filter.rects.count {
-                    filter.selectedRectIndex = filter.rects.isEmpty ? nil : filter.rects.count - 1
-                }
-                return filter.rects.isEmpty
-            }
+            if let filter = layer as? FilterLayer { return Self.trimFilter(filter, to: frame, shift: shift) }
             guard Self.layer(layer, visiblyIntersects: frame) else { return true }
             layer.move(by: shift)
             return false
@@ -533,16 +531,44 @@ public final class EditorDocument {
         return true
     }
 
+    /// Trims a blur/spotlight's areas to the crop `frame` and moves them by `shift` into the cropped image.
+    /// True when no area is left (the layer goes).
+    static func trimFilter(_ filter: FilterLayer, to frame: CGRect, shift: CGPoint) -> Bool {
+        // A spotlight's border is centered on its rect: trim it inside the frame so the border stays whole
+        let limit = filter.filterMode == .spotlight ? frame.insetBy(dx: filter.strokeWidth / 2.0, dy: filter.strokeWidth / 2.0) : frame
+        filter.rects = filter.rects.compactMap { r in
+            let kept = r.standardized.intersection(limit)
+            return kept.isNull || kept.width < 1 || kept.height < 1 ? nil : kept.offsetBy(dx: shift.x, dy: shift.y)
+        }
+        filter.detectedTextRects = filter.detectedTextRects.compactMap { r in
+            let kept = r.intersection(frame)
+            return kept.isNull ? nil : kept.offsetBy(dx: shift.x, dy: shift.y)
+        }
+        filter.selectedRectIndex = clampedSelection(filter.selectedRectIndex, count: filter.rects.count)
+        return filter.rects.isEmpty
+    }
+
+    /// A selected rectangle index that fell off the end moves to the last rectangle (nil when none are left)
+    static func clampedSelection(_ index: Int?, count: Int) -> Int? {
+        guard let index = index, index >= count else { return index }
+        return count == 0 ? nil : count - 1
+    }
+
     /// Whether `layer` paints a clearly visible pixel inside `frame`. Bounding boxes include shadows, arrowhead
     /// slack and hit margins, so they report overlap for annotations that sit visibly outside. Threshold ~31%:
     /// above every drop shadow (25% black) and below the faintest stroke (the 40% highlighter).
     static func layer(_ layer: AnnotationLayer, visiblyIntersects frame: CGRect) -> Bool {
         let region = layer.getBoundingBox().intersection(frame).integral
         guard !region.isNull, region.width >= 1, region.height >= 1 else { return false }
+        return paintsVisiblePixel(layer, in: region) ?? true // can't tell: keep it
+    }
+
+    /// Whether `layer` paints a pixel at least ~31% opaque inside `region` (whole pixels); nil when no bitmap
+    static func paintsVisiblePixel(_ layer: AnnotationLayer, in region: CGRect) -> Bool? {
         let width = Int(region.width), height = Int(region.height)
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: colorSpaceRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = context.data else { return true } // can't tell: keep it
+              let data = context.data else { return nil }
         // Same flipped canvas coordinates the layers draw in
         context.translateBy(x: 0, y: region.height)
         context.scaleBy(x: 1, y: -1)
@@ -553,10 +579,7 @@ public final class EditorDocument {
         NSGraphicsContext.restoreGraphicsState()
 
         let bytes = data.bindMemory(to: UInt8.self, capacity: width * height * 4)
-        for i in stride(from: 3, to: width * height * 4, by: 4) where bytes[i] >= 80 {
-            return true
-        }
-        return false
+        return stride(from: 3, to: width * height * 4, by: 4).contains { bytes[$0] >= 80 }
     }
 
     /// The pixels of `frame` (top-left image coordinates); parts outside the image are transparent
@@ -564,15 +587,25 @@ public final class EditorDocument {
         let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         // Always copied into its own buffer: CGImage.cropping(to:) shares the parent's pixels, which would
         // keep the full original alive for the document's lifetime, even after undo history drops it
-        let width = Int(frame.width), height = Int(frame.height)
-        let colorSpace = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? colorSpaceSRGB
-        guard width > 0, height > 0, let context = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
+        guard let context = makeBitmapContext(width: Int(frame.width), height: Int(frame.height),
+                                              colorSpace: renderColorSpace(for: image)) else { return nil }
         // CGContext is bottom-left: the image's top edge sits at (frame.minY) below the crop's top edge
         context.draw(image, in: CGRect(x: -frame.minX, y: frame.maxY - imageBounds.height, width: imageBounds.width, height: imageBounds.height))
         return context.makeImage()
+    }
+
+    /// The image's own color space when it is RGB (a capture's display profile stays intact), else sRGB
+    static func renderColorSpace(for image: CGImage) -> CGColorSpace {
+        image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? colorSpaceSRGB
+    }
+
+    /// A native BGRA bitmap (drawing a capture into it is a plain copy); nil for an empty size
+    static func makeBitmapContext(width: Int, height: Int, colorSpace: CGColorSpace) -> CGContext? {
+        guard width > 0 && height > 0 else { return nil }
+        return CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
     }
 
     private func replaceImage(_ image: CGImage) {
@@ -606,69 +639,76 @@ public final class EditorDocument {
         return max(0, min(maxElasticMargin, m.rounded(.down)))
     }
 
-    public func computeElasticBounds() {
-        // 1. Initialize computedBounds = originalImageBounds
-        var computedMinX = originalImageBounds.minX
-        var computedMinY = originalImageBounds.minY
-        var computedMaxX = originalImageBounds.maxX
-        var computedMaxY = originalImageBounds.maxY
+    /// The extent of the image and everything drawn on it, as edges (kept apart so no rounding creeps in)
+    struct CanvasExtent: Equatable {
+        var minX: CGFloat, minY: CGFloat, maxX: CGFloat, maxY: CGFloat
 
-        // 2. Iterate through all active layers. Get layerBounds = layer.getBoundingBox()
-        for layer in layers where layer.isVisible {
-            if let ruler = layer as? DimensionLayer { ruler.labelBounds = originalImageBounds }
-            // Blur/spotlight areas count by their own rects, not the padded hit box: an area reaching the
-            // image edge (e.g. trimmed by a crop) must not grow the canvas
-            let layerBounds: CGRect
-            if let filter = layer as? FilterLayer {
-                guard let first = filter.rects.first else { continue }
-                let union = filter.rects.dropFirst().reduce(first.standardized) { $0.union($1.standardized) }
-                // A spotlight's border straddles its rect; blur has no outline
-                let border = filter.filterMode == .spotlight ? filter.strokeWidth / 2.0 : 0.0
-                layerBounds = union.insetBy(dx: -border, dy: -border)
-            } else {
-                layerBounds = layer.getBoundingBox()
-            }
-            // 3. Union of everything that reaches past the image (padded once below)
-            computedMinX = min(computedMinX, layerBounds.minX)
-            computedMinY = min(computedMinY, layerBounds.minY)
-            computedMaxX = max(computedMaxX, layerBounds.maxX)
-            computedMaxY = max(computedMaxY, layerBounds.maxY)
+        init(_ rect: CGRect) {
+            minX = rect.minX
+            minY = rect.minY
+            maxX = rect.maxX
+            maxY = rect.maxY
         }
 
-        // 10 pt of room past the outermost annotation, on whole pixels: a fractional origin would draw
-        // (and export) the screenshot at a sub-pixel offset, resampling every pixel
-        let image = originalImageBounds
-        if computedMinX < image.minX { computedMinX = (computedMinX - 10.0).rounded(.down) }
-        if computedMinY < image.minY { computedMinY = (computedMinY - 10.0).rounded(.down) }
-        if computedMaxX > image.maxX { computedMaxX = (computedMaxX + 10.0).rounded(.up) }
-        if computedMaxY > image.maxY { computedMaxY = (computedMaxY + 10.0).rounded(.up) }
+        mutating func include(_ rect: CGRect) {
+            minX = min(minX, rect.minX)
+            minY = min(minY, rect.minY)
+            maxX = max(maxX, rect.maxX)
+            maxY = max(maxY, rect.maxY)
+        }
+    }
 
-        // Hard cap on growth: nudging (key repeat), dragging off-window or repeated pastes can push an
-        // annotation arbitrarily far, and every export allocates width x height x 4 bytes of canvas.
-        // Anything past the cap is clipped from the composition instead of growing it.
-        let margin = Self.elasticMargin(forImage: image.size)
-        computedMinX = max(computedMinX, image.minX - margin)
-        computedMinY = max(computedMinY, image.minY - margin)
-        computedMaxX = min(computedMaxX, image.maxX + margin)
-        computedMaxY = min(computedMaxY, image.maxY + margin)
-
-        // 4. Original Integrity: never shrink smaller than exact original background dimensions
-        computedMinX = min(computedMinX, originalImageBounds.minX)
-        computedMinY = min(computedMinY, originalImageBounds.minY)
-        computedMaxX = max(computedMaxX, originalImageBounds.maxX)
-        computedMaxY = max(computedMaxY, originalImageBounds.maxY)
-
-        let newBounds = CGRect(
-            x: computedMinX,
-            y: computedMinY,
-            width: computedMaxX - computedMinX,
-            height: computedMaxY - computedMinY
-        )
-
+    public func computeElasticBounds() {
+        var extent = CanvasExtent(originalImageBounds)
+        for layer in layers where layer.isVisible {
+            if let ruler = layer as? DimensionLayer { ruler.labelBounds = originalImageBounds }
+            guard let layerBounds = Self.elasticBounds(of: layer) else { continue }
+            // Union of everything that reaches past the image (padded once below)
+            extent.include(layerBounds)
+        }
+        let newBounds = Self.elasticCanvas(enclosing: extent, image: originalImageBounds)
         if newBounds != activeCanvasBounds {
             activeCanvasBounds = newBounds
             onBoundsChanged?(newBounds)
         }
+    }
+
+    /// The area a layer needs on the canvas. Blur/spotlight areas count by their own rects, not the padded hit
+    /// box: an area reaching the image edge (e.g. trimmed by a crop) must not grow the canvas. Nil when it has none.
+    static func elasticBounds(of layer: AnnotationLayer) -> CGRect? {
+        guard let filter = layer as? FilterLayer else { return layer.getBoundingBox() }
+        guard let first = filter.rects.first else { return nil }
+        let union = filter.rects.dropFirst().reduce(first.standardized) { $0.union($1.standardized) }
+        // A spotlight's border straddles its rect; blur has no outline
+        let border = filter.filterMode == .spotlight ? filter.strokeWidth / 2.0 : 0.0
+        return union.insetBy(dx: -border, dy: -border)
+    }
+
+    /// The canvas for `extent`: 10 pt of room past the outermost annotation, on whole pixels (a fractional origin
+    /// would draw and export the screenshot at a sub-pixel offset, resampling every pixel), capped at the elastic
+    /// margin and never smaller than the image
+    static func elasticCanvas(enclosing extent: CanvasExtent, image: CGRect) -> CGRect {
+        // Hard cap on growth: nudging (key repeat), dragging off-window or repeated pastes can push an
+        // annotation arbitrarily far, and every export allocates width x height x 4 bytes of canvas.
+        // Anything past the cap is clipped from the composition instead of growing it.
+        let margin = elasticMargin(forImage: image.size)
+        let minX = lowerCanvasEdge(extent.minX, imageEdge: image.minX, margin: margin)
+        let minY = lowerCanvasEdge(extent.minY, imageEdge: image.minY, margin: margin)
+        let maxX = upperCanvasEdge(extent.maxX, imageEdge: image.maxX, margin: margin)
+        let maxY = upperCanvasEdge(extent.maxY, imageEdge: image.maxY, margin: margin)
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    /// A left/top canvas edge for content reaching `value`
+    static func lowerCanvasEdge(_ value: CGFloat, imageEdge: CGFloat, margin: CGFloat) -> CGFloat {
+        let padded = value < imageEdge ? (value - 10.0).rounded(.down) : value
+        return min(max(padded, imageEdge - margin), imageEdge)
+    }
+
+    /// A right/bottom canvas edge for content reaching `value`
+    static func upperCanvasEdge(_ value: CGFloat, imageEdge: CGFloat, margin: CGFloat) -> CGFloat {
+        let padded = value > imageEdge ? (value + 10.0).rounded(.up) : value
+        return max(min(padded, imageEdge + margin), imageEdge)
     }
 
     // MARK: - Composition Rendering (Section 6)
@@ -691,20 +731,10 @@ public final class EditorDocument {
 
         let width = Int(ceil(activeCanvasBounds.width))
         let height = Int(ceil(activeCanvasBounds.height))
-        guard width > 0 && height > 0 else { return nil }
-
-        // The image's own color space (a capture's display profile stays intact) and native BGRA layout,
-        // so drawing the original is a plain copy rather than a per-pixel conversion
-        let colorSpace = originalImage.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? Self.colorSpaceSRGB
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
+        // The image's own color space and native BGRA layout, so drawing the original is a plain copy
+        // rather than a per-pixel conversion
+        guard let context = Self.makeBitmapContext(width: width, height: height,
+                                                   colorSpace: Self.renderColorSpace(for: originalImage)) else { return nil }
 
         // 1. Clear active bounds to transparent
         context.clear(CGRect(x: 0, y: 0, width: width, height: height))
@@ -726,24 +756,27 @@ public final class EditorDocument {
         context.draw(originalImage, in: CGRect(x: originalImageBounds.origin.x, y: 0, width: originalImageBounds.width, height: originalImageBounds.height))
         context.restoreGState()
 
-        // 3a. Draw Blur / Pixelate Filter layers first (always UNDER spotlight overlay)
-        for layer in layers where layer.isVisible {
-            if let filterLayer = layer as? FilterLayer, filterLayer.filterMode != .spotlight {
-                filterLayer.applyFilter(to: originalImage, canvasBounds: activeCanvasBounds, in: context)
-            }
-        }
+        drawFilterLayers(in: context)
+        drawVectorLayers(in: context)
 
-        // 3b. Draw Spotlight overlay (always ON TOP of blur layers)
-        for layer in layers where layer.isVisible {
-            if let filterLayer = layer as? FilterLayer, filterLayer.filterMode == .spotlight {
-                filterLayer.applyFilter(to: originalImage, canvasBounds: activeCanvasBounds, in: context)
-            }
-        }
+        return context.makeImage()
+    }
 
-        // 4. Sort AnnotationLayer array by zIndex
+    /// 3. Blur / pixelate areas first (always UNDER the spotlight overlay), then the spotlight overlay
+    private func drawFilterLayers(in context: CGContext) {
+        let filters = layers.filter { $0.isVisible }.compactMap { $0 as? FilterLayer }
+        for filterLayer in filters where filterLayer.filterMode != .spotlight {
+            filterLayer.applyFilter(to: originalImage, canvasBounds: activeCanvasBounds, in: context)
+        }
+        for filterLayer in filters where filterLayer.filterMode == .spotlight {
+            filterLayer.applyFilter(to: originalImage, canvasBounds: activeCanvasBounds, in: context)
+        }
+    }
+
+    /// 4-5. Vector layers (shapes, arrows, text) sorted by zIndex
+    private func drawVectorLayers(in context: CGContext) {
         let sorted = layers.filter { $0.isVisible }.sorted { $0.zIndex < $1.zIndex }
 
-        // 5. Draw Vector Layers (Shapes, Arrows, Text)
         let nsCtx = NSGraphicsContext(cgContext: context, flipped: true)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsCtx
@@ -753,7 +786,5 @@ public final class EditorDocument {
         }
 
         NSGraphicsContext.restoreGraphicsState()
-
-        return context.makeImage()
     }
 }

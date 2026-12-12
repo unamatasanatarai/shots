@@ -18,7 +18,7 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
     private var pngData: Data?
     private var changeCount = 0
 
-    private init(makeImage: @escaping () -> CGImage?, pngData: Data?) {
+    init(makeImage: @escaping () -> CGImage?, pngData: Data?) {
         self.makeImage = makeImage
         self.pngData = pngData
     }
@@ -72,17 +72,25 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
         pb.setData(png, forType: .png)
     }
 
-    private func data(for type: NSPasteboard.PasteboardType) -> Data? {
+    func data(for type: NSPasteboard.PasteboardType) -> Data? {
         lock.lock()
         defer { lock.unlock() }
         if type == .png, let png = pngData { return png }
+        guard let image = resolvedImage() else { return nil }
+        return encodeKeepingPNG(image, as: type)
+    }
+
+    /// The image, rendered on first use (caller holds `lock`)
+    private func resolvedImage() -> CGImage? {
         if image == nil { image = makeImage() }
-        guard let image = image else { return nil }
-        if type == .png {
-            pngData = Self.encode(image, as: .png)
-            return pngData
-        }
-        return Self.encode(image, as: .tiff)
+        return image
+    }
+
+    /// TIFF is encoded on each request; PNG is kept for later pastes (caller holds `lock`)
+    private func encodeKeepingPNG(_ image: CGImage, as type: NSPasteboard.PasteboardType) -> Data? {
+        guard type == .png else { return Self.encode(image, as: .tiff) }
+        pngData = Self.encode(image, as: .png)
+        return pngData
     }
 
     private static func encode(_ image: CGImage, as type: UTType) -> Data? {

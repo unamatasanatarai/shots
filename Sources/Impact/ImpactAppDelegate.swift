@@ -6,34 +6,63 @@ public final class ImpactAppDelegate: NSObject, NSApplicationDelegate {
     /// Tracks whether a file was delivered via Apple Events (Finder "Open With", etc.)
     private var receivedOpenFileEvent: Bool = false
 
+    // App hooks, swapped by tests so nothing opens, quits or waits
+    /// Opens an image file in the editor
+    var openImageFile: (URL) -> Void = { ImpactAppCoordinator.shared.openImageFile(url: $0) }
+    /// Opens the empty editor window
+    var openEmptyEditor: () -> Void = { ImpactAppCoordinator.shared.openEmptyEditor() }
+    /// Runs a block on the main queue after a delay (seconds)
+    var runAfter: (TimeInterval, @escaping () -> Void) -> Void = { delay, block in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: block)
+    }
+    /// Quits Impact
+    var terminate: () -> Void = { NSApp.terminate(nil) }
+    /// The window that shows the "press again" prompt
+    var promptWindow: () -> NSWindow? = { NSApp.keyWindow ?? NSApp.windows.first }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         setupDoubleCmdQMonitor()
+        performLaunchAction(Self.launchAction(for: CommandLine.arguments))
+    }
 
-        let args = CommandLine.arguments
+    enum LaunchAction: Equatable {
+        /// A file named on the command line (`--file <path>` or a bare first argument)
+        case openFile(String)
+        /// No file named: the empty editor, unless Finder delivers a file meanwhile
+        case openEmptyEditor
+    }
+
+    static func launchAction(for args: [String]) -> LaunchAction {
         if let idx = args.firstIndex(of: "--file"), idx + 1 < args.count {
-            let path = args[idx + 1]
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                ImpactAppCoordinator.shared.openImageFile(url: URL(fileURLWithPath: path))
-            }
-        } else if args.count > 1 && !args[1].hasPrefix("-") {
-            let path = args[1]
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                ImpactAppCoordinator.shared.openImageFile(url: URL(fileURLWithPath: path))
-            }
-        } else {
+            return .openFile(args[idx + 1])
+        }
+        if args.count > 1 && !args[1].hasPrefix("-") {
+            return .openFile(args[1])
+        }
+        return .openEmptyEditor
+    }
+
+    func performLaunchAction(_ action: LaunchAction) {
+        switch action {
+        case .openFile(let path):
+            let open = openImageFile
+            runAfter(0.1) { open(URL(fileURLWithPath: path)) }
+        case .openEmptyEditor:
             // If macOS delivered an openFile Apple Event (e.g. Finder "Open With"), it arrives
             // between didFinishLaunching and next cycle. Wait briefly to skip empty state if file is incoming.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self = self, !self.receivedOpenFileEvent else { return }
-                ImpactAppCoordinator.shared.openEmptyEditor()
-            }
+            runAfter(0.25) { [weak self] in self?.openEmptyEditorUnlessFileArrived() }
         }
+    }
+
+    func openEmptyEditorUnlessFileArrived() {
+        guard !receivedOpenFileEvent else { return }
+        openEmptyEditor()
     }
 
     public func application(_ application: NSApplication, openFile filename: String) -> Bool {
         receivedOpenFileEvent = true
-        ImpactAppCoordinator.shared.openImageFile(url: URL(fileURLWithPath: filename))
+        openImageFile(URL(fileURLWithPath: filename))
         return true
     }
 
@@ -57,7 +86,7 @@ public final class ImpactAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            ImpactAppCoordinator.shared.openEmptyEditor()
+            openEmptyEditor()
         }
         return true
     }
@@ -72,36 +101,40 @@ public final class ImpactAppDelegate: NSObject, NSApplicationDelegate {
     private func setupDoubleCmdQMonitor() {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return event }
-
-            // Check for Cmd+Q (keyCode 12 on macOS QWERTY, charactersIgnoringModifiers == "q")
-            let isCommand = event.modifierFlags.contains(.command)
-            let isQ = event.keyCode == 12 || event.charactersIgnoringModifiers?.lowercased() == "q"
-
-            if isCommand && isQ {
-                let now = ProcessInfo.processInfo.systemUptime
-                let elapsed = now - self.lastCmdQTime
-
-                if elapsed <= 1.0 {
-                    // Double Cmd+Q triggered -> quit application
-                    NSApp.terminate(nil)
-                    return nil
-                } else {
-                    // First Cmd+Q press -> record timestamp and show prompt
-                    self.lastCmdQTime = now
-                    self.showDoubleCmdQPrompt()
-                    return nil
-                }
-            }
-
-            return event
+            return self.handleKeyDown(event, at: ProcessInfo.processInfo.systemUptime)
         }
     }
 
-    private func showDoubleCmdQPrompt() {
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first else { return }
+    /// Cmd+Q (keyCode 12 on macOS QWERTY, charactersIgnoringModifiers == "q")
+    static func isQuitShortcut(_ event: NSEvent) -> Bool {
+        let isQ = event.keyCode == 12 || event.charactersIgnoringModifiers?.lowercased() == "q"
+        return event.modifierFlags.contains(.command) && isQ
+    }
 
+    /// Double Cmd+Q quits: the first press only shows a prompt. Returns the event to pass on, nil when consumed.
+    func handleKeyDown(_ event: NSEvent, at now: TimeInterval) -> NSEvent? {
+        guard Self.isQuitShortcut(event) else { return event }
+        if now - lastCmdQTime <= 1.0 {
+            // Double Cmd+Q triggered -> quit application
+            terminate()
+            return nil
+        }
+        // First Cmd+Q press -> record timestamp and show prompt
+        lastCmdQTime = now
+        showDoubleCmdQPrompt()
+        return nil
+    }
+
+    static let doubleCmdQPromptID = NSUserInterfaceItemIdentifier("DoubleCmdQPromptPill")
+
+    func showDoubleCmdQPrompt() {
+        guard let window = promptWindow() else { return }
+        Self.showDoubleCmdQPrompt(in: window)
+    }
+
+    static func showDoubleCmdQPrompt(in window: NSWindow) {
         // Subtle overlay HUD pill inside the active window
-        let pillId = NSUserInterfaceItemIdentifier("DoubleCmdQPromptPill")
+        let pillId = doubleCmdQPromptID
         window.contentView?.subviews.first(where: { $0.identifier == pillId })?.removeFromSuperview()
 
         let pill = NSVisualEffectView()
