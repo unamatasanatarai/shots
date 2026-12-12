@@ -169,19 +169,20 @@ public final class ScreenshotHistoryService {
             }
             return true
         }
-        if let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            SaveService.shared.copyToPasteboard(image: cgImage, fileURL: fileURL)
-            return true
-        }
-
-        guard let image = NSImage(contentsOf: fileURL),
-              let tiffData = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffData),
-              let cgImage = bitmap.cgImage else {
+        guard let cgImage = Self.decodeImageFile(fileURL) else {
             return false
         }
         SaveService.shared.copyToPasteboard(image: cgImage, fileURL: fileURL)
         return true
+    }
+
+    /// Decodes the file with ImageIO, falling back to NSImage for formats ImageIO cannot read
+    static func decodeImageFile(_ fileURL: URL) -> CGImage? {
+        return CGImageSourceCreateWithURL(fileURL as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            ?? decodeViaNSImage(fileURL)
+    }
+
+    static func decodeViaNSImage(_ fileURL: URL) -> CGImage? {
+        return NSImage(contentsOf: fileURL)?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }?.cgImage
     }
 }

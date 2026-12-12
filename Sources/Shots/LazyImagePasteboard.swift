@@ -24,7 +24,11 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
 
     /// Writes the promise to the general pasteboard. `makeImage` runs at most once, on the first paste;
     /// already encoded PNG data is put on the pasteboard as is.
-    public static func write(pngData: Data? = nil, makeImage: @escaping () -> CGImage?) {
+    public static func write(
+        pngData: Data? = nil,
+        to pb: NSPasteboard = .general,
+        makeImage: @escaping () -> CGImage?
+    ) {
         let provider = LazyImagePasteboard(makeImage: makeImage, pngData: pngData)
         let item = NSPasteboardItem()
         if let data = pngData {
@@ -34,7 +38,6 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
             item.setDataProvider(provider, forTypes: [.png, .tiff])
         }
 
-        let pb = NSPasteboard.general
         lock.lock()
         defer { lock.unlock() }
         pb.clearContents()
@@ -59,14 +62,13 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
     }
 
     /// Fulfils the outstanding promise before the app quits, while the pasteboard still holds it
-    public static func resolveBeforeTermination() {
+    public static func resolveBeforeTermination(pasteboard pb: NSPasteboard = .general) {
         lock.lock()
         let provider = current
         current = nil
         lock.unlock()
-        guard let provider = provider, NSPasteboard.general.changeCount == provider.changeCount,
+        guard let provider = provider, pb.changeCount == provider.changeCount,
               let png = provider.data(for: .png) else { return }
-        let pb = NSPasteboard.general
         pb.clearContents()
         pb.setData(png, forType: .png)
     }

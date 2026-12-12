@@ -47,34 +47,33 @@ public final class SaveService {
 
     /// Encodes a CGImage into lossless PNG data using fast hardware-accelerated ImageIO.
     public func encodePNG(image: CGImage) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else {
-            return nil
-        }
-        return data as Data
+        return Self.encode(image, typeIdentifier: UTType.png.identifier as CFString, options: nil)
     }
 
     /// Generic image encoder supporting configured formats (PNG, JPG) using direct ImageIO.
     public func encodeImage(_ image: CGImage, format: ImageFormat = .png, quality: Double = 0.8) -> Data? {
-        let typeIdentifier: CFString
-        var options: [CFString: Any] = [:]
+        let parameters = Self.encodingParameters(format: format, quality: quality)
+        return Self.encode(image, typeIdentifier: parameters.typeIdentifier, options: parameters.options)
+    }
+
+    /// ImageIO type and destination options for a format; JPG quality is clamped to 0.01...1.0
+    static func encodingParameters(format: ImageFormat, quality: Double) -> (typeIdentifier: CFString, options: CFDictionary?) {
         switch format {
         case .png:
-            typeIdentifier = UTType.png.identifier as CFString
+            return (UTType.png.identifier as CFString, nil)
         case .jpg:
-            typeIdentifier = UTType.jpeg.identifier as CFString
             let clampedQuality = max(0.01, min(1.0, quality))
-            options[kCGImageDestinationLossyCompressionQuality] = clampedQuality
+            let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: clampedQuality]
+            return (UTType.jpeg.identifier as CFString, options as CFDictionary)
         }
+    }
+
+    private static func encode(_ image: CGImage, typeIdentifier: CFString, options: CFDictionary?) -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, typeIdentifier, 1, nil) else {
             return nil
         }
-        CGImageDestinationAddImage(destination, image, options.isEmpty ? nil : (options as CFDictionary))
+        CGImageDestinationAddImage(destination, image, options)
         guard CGImageDestinationFinalize(destination) else {
             return nil
         }
@@ -182,32 +181,34 @@ public final class SaveService {
             return latest
         }
 
-        let targetDir = directoryURL ?? AppSettings.shared.resolvedSaveDirectoryURL
+        guard let newest = Self.newestScreenshot(in: directoryURL ?? AppSettings.shared.resolvedSaveDirectoryURL) else {
+            return nil
+        }
+        latestSavedURL = newest
+        return newest
+    }
+
+    /// The most recently modified shot_*.png/jpg/jpeg file in `directoryURL`
+    static func newestScreenshot(in directoryURL: URL) -> URL? {
         guard let files = try? FileManager.default.contentsOfDirectory(
-            at: targetDir,
+            at: directoryURL,
             includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return nil
         }
+        return files.filter(isScreenshotFile).sorted { modificationDate(of: $0) > modificationDate(of: $1) }.first
+    }
 
-        let screenshotFiles = files.filter { url in
-            let ext = url.pathExtension.lowercased()
-            let filename = url.lastPathComponent
-            return (ext == "png" || ext == "jpg" || ext == "jpeg") && filename.hasPrefix("shot_")
-        }
+    private static let screenshotExtensions: Set<String> = ["png", "jpg", "jpeg"]
 
-        let sorted = screenshotFiles.sorted { u1, u2 in
-            let d1 = (try? u1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
-            let d2 = (try? u2.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
-            return d1 > d2
-        }
+    /// A shot_*.png/jpg/jpeg file name (extension case ignored)
+    static func isScreenshotFile(_ url: URL) -> Bool {
+        return screenshotExtensions.contains(url.pathExtension.lowercased()) && url.lastPathComponent.hasPrefix("shot_")
+    }
 
-        if let newest = sorted.first {
-            latestSavedURL = newest
-            return newest
-        }
-        return nil
+    private static func modificationDate(of url: URL) -> Date {
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
     }
 
     /// Reveals the latest screenshot in macOS Finder, selecting the file.
