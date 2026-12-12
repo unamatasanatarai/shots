@@ -163,17 +163,23 @@ public final class ModernToolbarButton: NSView {
     }
 
     func style(for state: VisualState) -> Style {
-        switch state {
-        case .active:
+        if state == .active {
             // Solid Apple system accent blue + pure white icon/text
             return Style(fill: Self.activeFill(isHovered: isHovered), border: resolvedCGColor(ImpactTheme.activeBorder), foreground: .white)
+        }
+        return inactiveStyle(for: state)
+    }
+
+    /// Pressed, hovered and normal styles (they do not depend on the hover-brightened active fill)
+    func inactiveStyle(for state: VisualState) -> Style {
+        switch state {
         case .pressed:
             // Darker highlight
             return Style(fill: resolvedCGColor(ImpactTheme.pressedFill), border: nil, foreground: ImpactTheme.toolbarForegroundStrong)
         case .hovered:
             // Highlight pill, stronger icon/text
             return Style(fill: resolvedCGColor(ImpactTheme.hoverFill), border: resolvedCGColor(ImpactTheme.hoverBorder), foreground: ImpactTheme.toolbarForegroundStrong)
-        case .normal:
+        default:
             // Transparent, soft icon/text
             return Style(fill: NSColor.clear.cgColor, border: nil, foreground: ImpactTheme.toolbarForeground)
         }
@@ -310,18 +316,20 @@ public final class ModernColorButton: NSView {
     }
 
     private func updateVisuals() {
-        if isActive {
-            ringView.layer?.borderColor = activeRingColor()
-        } else if isHovered {
-            ringView.layer?.borderColor = resolvedCGColor(ImpactTheme.swatchHoverRing)
-        } else {
-            ringView.layer?.borderColor = NSColor.clear.cgColor
-        }
+        ringView.layer?.borderColor = ringColor()
         // White and near-black swatches need an outline that contrasts with the popover in either mode
         if dotView.layer?.borderWidth ?? 0 > 0 {
             dotView.layer?.borderColor = resolvedCGColor(ImpactTheme.swatchBorder)
         }
     }
+
+    /// The selection ring: the active ring, a hover ring, or none
+    func ringColor() -> CGColor {
+        if isActive { return activeRingColor() }
+        return isHovered ? resolvedCGColor(ImpactTheme.swatchHoverRing) : NSColor.clear.cgColor
+    }
+
+    var ringBorderColor: CGColor? { ringView.layer?.borderColor }
 
     /// Ring around the active swatch: a lighter red for red, a contrasting ring for white, else the swatch color
     func activeRingColor() -> CGColor {
@@ -667,6 +675,11 @@ public final class EditorToolbarView: NSVisualEffectView {
 
     public internal(set) var contentStackView: NSStackView?
 
+    /// Pops up a menu at a point in a view; tests swap it out because the real popUp runs a tracking loop
+    var popUpMenu: (NSMenu, NSPoint, NSView) -> Void = { menu, location, view in
+        menu.popUp(positioning: nil, at: location, in: view)
+    }
+
     public init(canvasView: EditorCanvasView) {
         self.canvasView = canvasView
         super.init(frame: NSRect(x: 0, y: 0, width: 880, height: 44))
@@ -872,16 +885,10 @@ public final class EditorToolbarView: NSVisualEffectView {
         let totalCount = collapsibleToolDefinitions.count
         let visibleCount = Self.visibleToolCount(forWidth: totalW, totalCount: totalCount)
 
-        if visibleCount >= totalCount {
-            for def in collapsibleToolDefinitions {
-                toolButtons[def.type]?.isHidden = false
-            }
-            overflowButton?.isHidden = true
-        } else {
-            overflowButton?.isHidden = false
-            for (index, def) in collapsibleToolDefinitions.enumerated() {
-                toolButtons[def.type]?.isHidden = (index >= visibleCount)
-            }
+        // Tools past the visible count go to the overflow menu; the overflow button shows only when one does
+        overflowButton?.isHidden = visibleCount >= totalCount
+        for (index, def) in collapsibleToolDefinitions.enumerated() {
+            toolButtons[def.type]?.isHidden = (index >= visibleCount)
         }
 
         // Pointer and the actions menu are strictly always visible
@@ -957,7 +964,7 @@ public final class EditorToolbarView: NSVisualEffectView {
     public func showActionsMenu() {
         guard let btn = actionsMenuButton else { return }
         let menu = buildActionsMenu()
-        menu.popUp(positioning: nil, at: NSPoint(x: btn.bounds.maxX - menu.size.width, y: btn.bounds.minY - 4), in: btn)
+        popUpMenu(menu, NSPoint(x: btn.bounds.maxX - menu.size.width, y: btn.bounds.minY - 4), btn)
     }
 
     public func performUndoAction() {
@@ -986,11 +993,11 @@ public final class EditorToolbarView: NSVisualEffectView {
         onPinToggle?(isPinned)
     }
 
-    @objc private func actionsUndoSelected(_ sender: NSMenuItem) { performUndoAction() }
-    @objc private func actionsOpenSelected(_ sender: NSMenuItem) { performOpenAction() }
-    @objc private func actionsCopySelected(_ sender: NSMenuItem) { performCopyAction() }
-    @objc private func actionsSaveSelected(_ sender: NSMenuItem) { performSaveAction() }
-    @objc private func actionsPinSelected(_ sender: NSMenuItem) { togglePinned() }
+    @objc func actionsUndoSelected(_ sender: NSMenuItem) { performUndoAction() }
+    @objc func actionsOpenSelected(_ sender: NSMenuItem) { performOpenAction() }
+    @objc func actionsCopySelected(_ sender: NSMenuItem) { performCopyAction() }
+    @objc func actionsSaveSelected(_ sender: NSMenuItem) { performSaveAction() }
+    @objc func actionsPinSelected(_ sender: NSMenuItem) { togglePinned() }
 
     public func buildOverflowMenu() -> NSMenu {
         let menu = NSMenu(title: "Tools")
@@ -1029,8 +1036,7 @@ public final class EditorToolbarView: NSVisualEffectView {
     public func showOverflowMenu() {
         guard let overflowBtn = overflowButton else { return }
         let menu = buildOverflowMenu()
-        let location = NSPoint(x: 0, y: -4)
-        menu.popUp(positioning: nil, at: location, in: overflowBtn)
+        popUpMenu(menu, NSPoint(x: 0, y: -4), overflowBtn)
     }
 
     @objc func overflowToolSelected(_ sender: NSMenuItem) {
@@ -1063,8 +1069,7 @@ public final class EditorToolbarView: NSVisualEffectView {
     public func showZoomPresetsMenu() {
         guard let btn = zoomPercentButton else { return }
         let menu = buildZoomPresetsMenu()
-        let location = NSPoint(x: 0, y: -4)
-        menu.popUp(positioning: nil, at: location, in: btn)
+        popUpMenu(menu, NSPoint(x: 0, y: -4), btn)
     }
 
     public func buildZoomPresetsMenu() -> NSMenu {
@@ -1093,41 +1098,45 @@ public final class EditorToolbarView: NSVisualEffectView {
 
         menu.addItem(NSMenuItem.separator())
 
-        let presets: [Int] = [25, 50, 75, 100, 150, 200, 400, 800]
-        for p in presets {
-            let keyEq = (p == 100) ? "0" : ""
-            let item = NSMenuItem(title: "\(p)%", action: #selector(zoomPresetPercentSelected(_:)), keyEquivalent: keyEq)
-            if p == 100 {
-                item.keyEquivalentModifierMask = [.command]
-            }
-            item.target = self
-            item.representedObject = CGFloat(p) / 100.0
-            if currentPercent == p {
-                item.state = .on
-            }
-            menu.addItem(item)
+        for p in Self.zoomPresetPercents {
+            menu.addItem(zoomPresetItem(percent: p, currentPercent: currentPercent))
         }
 
         return menu
     }
 
-    @objc private func zoomInSelected(_ sender: NSMenuItem) {
+    static let zoomPresetPercents: [Int] = [25, 50, 75, 100, 150, 200, 400, 800]
+
+    /// One "N%" preset; 100% gets ⌘0 and the current zoom is checked
+    func zoomPresetItem(percent p: Int, currentPercent: Int) -> NSMenuItem {
+        let item = NSMenuItem(title: "\(p)%", action: #selector(zoomPresetPercentSelected(_:)), keyEquivalent: "")
+        if p == 100 {
+            item.keyEquivalent = "0"
+            item.keyEquivalentModifierMask = [.command]
+        }
+        item.target = self
+        item.representedObject = CGFloat(p) / 100.0
+        item.state = currentPercent == p ? .on : .off
+        return item
+    }
+
+    @objc func zoomInSelected(_ sender: NSMenuItem) {
         onZoomInRequested?()
     }
 
-    @objc private func zoomOutSelected(_ sender: NSMenuItem) {
+    @objc func zoomOutSelected(_ sender: NSMenuItem) {
         onZoomOutRequested?()
     }
 
-    @objc private func zoomPresetFitSelected(_ sender: NSMenuItem) {
+    @objc func zoomPresetFitSelected(_ sender: NSMenuItem) {
         onZoomFitRequested?()
     }
 
-    @objc private func zoomPresetResetSelected(_ sender: NSMenuItem) {
+    @objc func zoomPresetResetSelected(_ sender: NSMenuItem) {
         onZoomResetRequested?()
     }
 
-    @objc private func zoomPresetPercentSelected(_ sender: NSMenuItem) {
+    @objc func zoomPresetPercentSelected(_ sender: NSMenuItem) {
         if let scale = sender.representedObject as? CGFloat {
             onZoomSetRequested?(scale)
         }
@@ -1162,11 +1171,8 @@ public final class EditorToolbarView: NSVisualEffectView {
     }
 
     public func showColorPopout() {
-        guard let btn = singleColorButton, btn.window != nil else { return }
-        if let existing = colorPopover, existing.isShown {
-            existing.performClose(nil)
-            return
-        }
+        // A second click on the swatch closes the open popover
+        guard let btn = popoutAnchor, !closeShownColorPopover() else { return }
 
         let popover = NSPopover()
         popover.behavior = .transient
@@ -1184,13 +1190,28 @@ public final class EditorToolbarView: NSVisualEffectView {
         self.colorPopover = popover
     }
 
+    /// The swatch the popover points at; nil while the toolbar is outside a window
+    var popoutAnchor: ModernSingleColorButton? {
+        guard let btn = singleColorButton, btn.window != nil else { return nil }
+        return btn
+    }
+
+    /// Closes the color popover if it is showing; true when it was
+    func closeShownColorPopover() -> Bool {
+        guard let existing = colorPopover, existing.isShown else { return false }
+        existing.performClose(nil)
+        return true
+    }
+
     /// The swatch color: the first selected annotation's (unless it is a blur), else the active color
     func currentSwatchHex() -> String {
-        let selected = canvasView?.document.getSelectedLayers() ?? []
-        if let first = selected.first, first.type != .blur {
-            return first.color
-        }
-        return canvasView?.document.activeColor ?? "#FF3B30"
+        selectedSwatchHex() ?? canvasView?.document.activeColor ?? "#FF3B30"
+    }
+
+    /// The first selected annotation's color, unless there is none or it is a blur
+    func selectedSwatchHex() -> String? {
+        guard let first = canvasView?.document.getSelectedLayers().first, first.type != .blur else { return nil }
+        return first.color
     }
 
     /// Applies a swatch: sets the active color and recolors the selection as one undo step
@@ -1209,18 +1230,25 @@ public final class EditorToolbarView: NSVisualEffectView {
     private func recolorSelection(_ selected: [AnnotationLayer], in doc: EditorDocument, to hex: String) {
         // Picking the color the selection already has changes nothing: no undo step
         let recolorable = selected.filter { $0.type != .blur }
-        if !recolorable.isEmpty && recolorable.allSatisfy({ $0.color == hex }) {
-            return
-        }
-        // A recolor during a callout editing session folds into the session's undo step
-        if self.canvasView?.isEditingCallout != true {
-            doc.saveSnapshot()
-        }
+        if Self.alreadyColored(recolorable, hex) { return }
+        saveSnapshotUnlessEditingCallout(doc)
         for layer in recolorable {
             layer.color = hex
         }
         self.canvasView?.syncCalloutEditorAppearance()
         doc.onNeedsDisplay?()
+    }
+
+    /// True when there is something to recolor and all of it already has `hex`
+    static func alreadyColored(_ layers: [AnnotationLayer], _ hex: String) -> Bool {
+        !layers.isEmpty && layers.allSatisfy { $0.color == hex }
+    }
+
+    /// A recolor during a callout editing session folds into the session's undo step
+    func saveSnapshotUnlessEditingCallout(_ doc: EditorDocument) {
+        if canvasView?.isEditingCallout != true {
+            doc.saveSnapshot()
+        }
     }
 
     /// With nothing selected and the Spotlight tool active, the swatch recolors the spotlight overlay
