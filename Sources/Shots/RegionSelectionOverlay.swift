@@ -33,7 +33,7 @@ public final class RegionSelectionCoordinator {
 
     /// internal(set) so tests can drive mode-specific logic without starting a session
     public internal(set) var activeMode: CaptureOverlayMode = .area
-    public private(set) var activeDelaySeconds: Int = 0
+    public internal(set) var activeDelaySeconds: Int = 0
     var overlayPanels: [NSPanel] = []
     /// Overlay panels kept between sessions (one per display) so starting a selection skips window creation
     var panelPool: [CGDirectDisplayID: NSPanel] = [:]
@@ -42,8 +42,8 @@ public final class RegionSelectionCoordinator {
     private static let panelPoolLifetime: TimeInterval = 30
     /// internal(set) so tests can simulate an active session without showing overlay windows
     public internal(set) var isSelecting = false
-    private var completionHandler: ((CGImage?) -> Void)?
-    private var regionCompletionHandler: ((SelectedRegionInfo?) -> Void)?
+    var completionHandler: ((CGImage?) -> Void)?
+    var regionCompletionHandler: ((SelectedRegionInfo?) -> Void)?
     private var rulerCompletionHandler: ((String?) -> Void)?
     private var colorPickerCompletionHandler: ((String?) -> Void)?
     public internal(set) var currentColorPickerValue: String?
@@ -91,7 +91,7 @@ public final class RegionSelectionCoordinator {
     var sessionWindowsFetchedAt: TimeInterval = 0
     private static let windowListRefreshInterval: TimeInterval = 0.25
     /// Modifier that turns a click into a full-display capture, read from settings at session start
-    private var fullDisplayModifier: CGEventFlags = .maskAlternate
+    var fullDisplayModifier: CGEventFlags = .maskAlternate
     var isFullDisplayModifierHeld = false
     /// A selection smaller than this (in either dimension) counts as a click
     static let minimumRegionSize: CGFloat = 6
@@ -109,6 +109,23 @@ public final class RegionSelectionCoordinator {
         pb.setString(text, forType: .string)
     }
     var showNotification: (String) -> Void = { OCRNotificationController.shared.show(snippet: $0) }
+    /// Captures of a finished selection and their side effects (same contract as above)
+    var captureWindowImage: (CGWindowID) -> CGImage? = { CaptureService.shared.captureWindow($0) }
+    var captureWindowImageWithCursor: (CGWindowID, Bool) -> CGImage? = {
+        CaptureService.shared.captureWindowWithCursor($0, includeCursor: $1)
+    }
+    var captureRegionImage: (CGDirectDisplayID, NSRect, NSSize) -> CGImage? = {
+        CaptureService.shared.captureRegion(displayID: $0, selRect: $1, in: $2)
+    }
+    var compositeCursor: (CGImage, NSScreen, NSRect?) -> CGImage? = {
+        CaptureService.shared.compositeCursor(on: $0, screen: $1, cropRect: $2)
+    }
+    var includeCursor: () -> Bool = { AppSettings.shared.includeCursor }
+    var recordLastCapture: (LastCaptureRecord) -> Void = { CaptureManager.shared.lastCapture = $0 }
+    var startCountdown: (Int, NSScreen, @escaping () -> Void, @escaping () -> Void) -> Void = {
+        CountdownHUDController.shared.startCountdown(seconds: $0, screen: $1, onComplete: $2, onCancel: $3)
+    }
+    var onScreenWindows: () -> [CaptureService.WindowInfo] = { CaptureService.shared.onScreenWindows() }
 
     private init() {
     }
@@ -166,7 +183,7 @@ public final class RegionSelectionCoordinator {
         delaySeconds: Int = 0,
         completion: @escaping (CGImage?) -> Void
     ) {
-        guard PermissionsManager.shared.ensurePermissions(for: "\(mode.rawValue) Selection"), !isSelecting else {
+        guard canStartSession(mode: mode) else {
             completion(nil)
             return
         }
@@ -190,13 +207,18 @@ public final class RegionSelectionCoordinator {
         // Local monitor for Escape, Tab, Return, Enter and Space
         installLocalKeyMonitor()
 
-        resetSessionState(primaryHeight: screens.first?.frame.height ?? 0)
+        resetSessionState(primaryHeight: Self.primaryScreenHeight(fallback: 0))
         prepareOverlayPanels(for: screens)
 
         // Install consuming event tap to intercept and swallow mouse clicks/drags
         installEventTap()
 
         showOverlays()
+    }
+
+    /// Permissions are granted and no session is active
+    private func canStartSession(mode: CaptureOverlayMode) -> Bool {
+        PermissionsManager.shared.ensurePermissions(for: "\(mode.rawValue) Selection") && !isSelecting
     }
 
     private static func promptAccessibilityIfNeeded() {
@@ -364,10 +386,7 @@ public final class RegionSelectionCoordinator {
         sessionWindows = []
         isFullDisplayModifierHeld = false
 
-        if let monitor = localKeyDownMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyDownMonitor = nil
-        }
+        removeLocalKeyMonitor()
 
         for panel in overlayPanels {
             panel.orderOut(nil)
@@ -397,6 +416,13 @@ public final class RegionSelectionCoordinator {
         let colorHandler = colorPickerCompletionHandler
         colorPickerCompletionHandler = nil
         colorHandler?(colorHex)
+    }
+
+    private func removeLocalKeyMonitor() {
+        if let monitor = localKeyDownMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyDownMonitor = nil
+        }
     }
 
     /// Releases the pooled overlay panels unless a new session is using them
@@ -456,7 +482,7 @@ public final class RegionSelectionCoordinator {
         RegionSelectionView.invisibleCursor.set()
     }
 
-    private func showSystemCursor() {
+    func showSystemCursor() {
         guard isCursorHidden else {
             NSCursor.arrow.set()
             return
@@ -558,104 +584,137 @@ public final class RegionSelectionCoordinator {
     @discardableResult
     func handleTapEvent(type: CGEventType, event: CGEvent) -> Bool {
         // Automatically recover if macOS disables the event tap due to timeout or user input
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
+        if Self.isTapDisabledEvent(type) {
+            reenableEventTap()
             return false
         }
 
         // The tap can still deliver events queued before it was removed; ignore them
         // so they cannot re-hide the cursor after the session has finished.
         guard isSelecting else { return false }
+        return Self.tapEventHandlers[type.rawValue]?(self, event) ?? false
+    }
 
-        let cgPoint = event.location
+    static func isTapDisabledEvent(_ type: CGEventType) -> Bool {
+        type == .tapDisabledByTimeout || type == .tapDisabledByUserInput
+    }
 
-        switch type {
-        case .mouseMoved:
-            liveCurrentPoint = cgPoint
-            if !isCursorHidden {
-                hideSystemCursor()
-            }
-            RegionSelectionView.invisibleCursor.set()
-            updateOverlays(globalCGPoint: cgPoint)
-            return true // consume
+    private func reenableEventTap() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
 
-        case .leftMouseDragged:
-            liveCurrentPoint = cgPoint
-            if !isCursorHidden {
-                hideSystemCursor()
-            }
-            RegionSelectionView.invisibleCursor.set()
-            updateOverlays(globalCGPoint: cgPoint)
-            return true // consume
+    typealias TapEventHandler = (RegionSelectionCoordinator, CGEvent) -> Bool
 
-        case .leftMouseDown:
-            if activeMode == .colorPicker {
-                copyCurrentColorPickerValue()
-                return true
-            }
-
-            liveStartPoint = cgPoint
-            liveCurrentPoint = cgPoint
-            liveIsDragging = true
-            isFullDisplayModifierHeld = event.flags.contains(fullDisplayModifier)
-            updateOverlays(globalCGPoint: cgPoint)
-            return true // consume
-
-        case .leftMouseUp:
-            if activeMode == .colorPicker {
-                if isSelecting {
-                    copyCurrentColorPickerValue()
-                }
-                return true
-            }
-
-            guard liveIsDragging, let start = liveStartPoint else { return true }
-            let end = cgPoint
-            liveIsDragging = false
-            liveCurrentPoint = nil
-            liveStartPoint = nil
-
-            if activeMode == .ruler {
-                let measurement = Self.rulerClipboardText(startCG: start, endCG: end)
-                copyToPasteboard(measurement)
-                OCRNotificationController.shared.show(snippet: "Ruler copied: \(measurement)")
-                finish(with: nil, measurement: measurement, colorHex: nil)
-                return true
-            }
-
-            // A click (no real drag) captures the window under the cursor unless the full-display modifier is held
-            var clickedWindow: CaptureService.WindowInfo?
-            if supportsWindowClick && !Self.isRegionSelection(start, end) && !event.flags.contains(fullDisplayModifier) {
-                clickedWindow = CaptureService.window(at: start, in: CaptureService.shared.onScreenWindows())
-            }
-            performLiveCapture(startCG: start, endCG: end, clickedWindow: clickedWindow)
-            return true // consume
-
-        case .flagsChanged:
-            let held = event.flags.contains(fullDisplayModifier)
-            if held != isFullDisplayModifierHeld {
-                isFullDisplayModifierHeld = held
-                if let point = liveCurrentPoint {
-                    updateOverlays(globalCGPoint: point)
-                }
-            }
-            return false // never swallow modifier changes
-
-        case .rightMouseDown:
-            finish(with: nil)
-            return true // consume
-
-        case .scrollWheel, .rightMouseUp, .otherMouseDown:
-            return true // consume
-
-        case .keyDown:
+    /// Session handlers by event type; events without a handler pass through
+    static let tapEventHandlers: [UInt32: TapEventHandler] = {
+        let consume: TapEventHandler = { _, _ in true }
+        return [
+            CGEventType.mouseMoved.rawValue: { $0.handlePointerMoved(to: $1.location) },
+            CGEventType.leftMouseDragged.rawValue: { $0.handlePointerMoved(to: $1.location) },
+            CGEventType.leftMouseDown.rawValue: { $0.handleLeftMouseDown($1) },
+            CGEventType.leftMouseUp.rawValue: { $0.handleLeftMouseUp($1) },
+            // Never swallow modifier changes
+            CGEventType.flagsChanged.rawValue: { $0.handleFlagsChanged($1.flags) },
+            CGEventType.rightMouseDown.rawValue: { coordinator, _ in coordinator.cancelSession() },
+            CGEventType.scrollWheel.rawValue: consume,
+            CGEventType.rightMouseUp.rawValue: consume,
+            CGEventType.otherMouseDown.rawValue: consume,
             // Escape cancels; Tab, Return, Enter and Space copy the color in the color picker
-            return handleSessionKey(keyCode: event.getIntegerValueField(.keyboardEventKeycode))
+            CGEventType.keyDown.rawValue: { $0.handleSessionKey(keyCode: $1.getIntegerValueField(.keyboardEventKeycode)) }
+        ]
+    }()
 
-        default:
-            return false
+    /// Right click: cancels the session (consumed)
+    func cancelSession() -> Bool {
+        finish(with: nil)
+        return true
+    }
+
+    /// Mouse moved or dragged: follow the pointer (consumed)
+    func handlePointerMoved(to cgPoint: CGPoint) -> Bool {
+        liveCurrentPoint = cgPoint
+        hideSystemCursor()
+        RegionSelectionView.invisibleCursor.set()
+        updateOverlays(globalCGPoint: cgPoint)
+        return true
+    }
+
+    /// Press: copies the color in the color picker, otherwise starts a drag (consumed)
+    func handleLeftMouseDown(_ event: CGEvent) -> Bool {
+        if activeMode == .colorPicker {
+            copyCurrentColorPickerValue()
+            return true
+        }
+        let cgPoint = event.location
+        liveStartPoint = cgPoint
+        liveCurrentPoint = cgPoint
+        liveIsDragging = true
+        isFullDisplayModifierHeld = event.flags.contains(fullDisplayModifier)
+        updateOverlays(globalCGPoint: cgPoint)
+        return true
+    }
+
+    /// Release: copies the color in the color picker, otherwise completes the drag (consumed)
+    func handleLeftMouseUp(_ event: CGEvent) -> Bool {
+        if activeMode == .colorPicker {
+            copyCurrentColorPickerValue()
+            return true
+        }
+        guard let start = endLiveDrag() else { return true }
+        completeGesture(start: start, end: event.location, flags: event.flags)
+        return true
+    }
+
+    /// Ends the drag in progress and returns its start point, or nil when no drag is in progress
+    func endLiveDrag() -> CGPoint? {
+        guard liveIsDragging, let start = liveStartPoint else { return nil }
+        liveIsDragging = false
+        liveCurrentPoint = nil
+        liveStartPoint = nil
+        return start
+    }
+
+    /// A finished gesture measures in ruler mode, otherwise captures the region, clicked window or display
+    func completeGesture(start: CGPoint, end: CGPoint, flags: CGEventFlags) {
+        if activeMode == .ruler {
+            finishRuler(start: start, end: end)
+            return
+        }
+        performLiveCapture(startCG: start, endCG: end, clickedWindow: clickedWindow(start: start, end: end, flags: flags))
+    }
+
+    func finishRuler(start: CGPoint, end: CGPoint) {
+        let measurement = Self.rulerClipboardText(startCG: start, endCG: end)
+        copyToPasteboard(measurement)
+        showNotification("Ruler copied: \(measurement)")
+        finish(with: nil, measurement: measurement, colorHex: nil)
+    }
+
+    /// A click (no real drag) captures the window under the cursor unless the full-display modifier is held
+    func clickedWindow(start: CGPoint, end: CGPoint, flags: CGEventFlags) -> CaptureService.WindowInfo? {
+        let modifierHeld = flags.contains(fullDisplayModifier)
+        guard Self.isWindowClick(supportsWindowClick: supportsWindowClick, start, end, modifierHeld: modifierHeld) else { return nil }
+        return CaptureService.window(at: start, in: onScreenWindows())
+    }
+
+    static func isWindowClick(supportsWindowClick: Bool, _ start: CGPoint, _ end: CGPoint, modifierHeld: Bool) -> Bool {
+        supportsWindowClick && !isRegionSelection(start, end) && !modifierHeld
+    }
+
+    /// Tracks the full-display modifier and redraws when it changes. Never swallows modifier changes.
+    func handleFlagsChanged(_ flags: CGEventFlags) -> Bool {
+        let held = flags.contains(fullDisplayModifier)
+        guard held != isFullDisplayModifierHeld else { return false }
+        isFullDisplayModifierHeld = held
+        redrawAtLivePoint()
+        return false
+    }
+
+    private func redrawAtLivePoint() {
+        if let point = liveCurrentPoint {
+            updateOverlays(globalCGPoint: point)
         }
     }
 
@@ -676,7 +735,7 @@ public final class RegionSelectionCoordinator {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - sessionWindowsFetchedAt >= Self.windowListRefreshInterval else { return }
         sessionWindowsFetchedAt = now
-        sessionWindows = CaptureService.shared.onScreenWindows()
+        sessionWindows = onScreenWindows()
     }
 
     /// The window a click at the current state would capture, in CG global space, or nil
@@ -825,8 +884,7 @@ public final class RegionSelectionCoordinator {
     }
 
     static func paddedPatch(from image: CGImage, cropRect: CGRect, imageBounds: CGRect) -> CGImage? {
-        let visible = cropRect.intersection(imageBounds)
-        guard !visible.isNull, !visible.isEmpty, let croppedPart = image.cropping(to: visible),
+        guard let (visible, croppedPart) = visiblePart(of: image, cropRect: cropRect, imageBounds: imageBounds),
               let patchCtx = rgbaContext(width: patchSize, height: patchSize) else { return nil }
         patchCtx.interpolationQuality = .none
         patchCtx.setFillColor(CGColor(gray: 0.12, alpha: 1.0))
@@ -836,6 +894,14 @@ public final class RegionSelectionCoordinator {
         let drawY = CGFloat(patchSize) - localTop - visible.height
         patchCtx.draw(croppedPart, in: CGRect(x: localX, y: drawY, width: visible.width, height: visible.height))
         return patchCtx.makeImage()
+    }
+
+    /// The part of `cropRect` inside the image, and its pixels; nil when the crop misses the image.
+    /// (A null intersection is also empty.)
+    static func visiblePart(of image: CGImage, cropRect: CGRect, imageBounds: CGRect) -> (rect: CGRect, image: CGImage)? {
+        let visible = cropRect.intersection(imageBounds)
+        guard !visible.isEmpty, let croppedPart = image.cropping(to: visible) else { return nil }
+        return (visible, croppedPart)
     }
 
     /// 8-bit sRGB RGBA bitmap context (premultiplied, big-endian), nil for an empty size
@@ -911,8 +977,13 @@ public final class RegionSelectionCoordinator {
         let width = patch.width, height = patch.height
         guard let ctx = rgbaContext(width: width, height: height) else { return nil }
         ctx.draw(patch, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return snapshot(of: ctx)
+    }
+
+    /// Image and raw RGBA bytes of an `rgbaContext`; nil for a context without a bitmap
+    static func snapshot(of ctx: CGContext) -> (image: CGImage, bytes: [UInt8])? {
         guard let data = ctx.data, let image = ctx.makeImage() else { return nil }
-        let bytes = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: width * height * 4))
+        let bytes = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: ctx.width * ctx.height * 4))
         return (image, bytes)
     }
 
@@ -1018,7 +1089,11 @@ public final class RegionSelectionCoordinator {
     public func extractColor(from image: CGImage, x: Int, y: Int) -> (hex: String, rgb: (r: Int, g: Int, b: Int))? {
         guard Self.isPixel(x: x, y: y, insideImageOfWidth: image.width, height: image.height),
               let cropped = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else { return nil }
+        return Self.pixelRGB(of: cropped).map { (hex: Self.hexString($0), rgb: $0) }
+    }
 
+    /// sRGB components of a (1x1) image's pixel
+    static func pixelRGB(of cropped: CGImage) -> (r: Int, g: Int, b: Int)? {
         var pixel: [UInt8] = [0, 0, 0, 0]
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
@@ -1028,17 +1103,17 @@ public final class RegionSelectionCoordinator {
             height: 1,
             bitsPerComponent: 8,
             bytesPerRow: 4,
-            space: Self.sRGBColorSpace,
+            space: sRGBColorSpace,
             bitmapInfo: bitmapInfo
         ) else { return nil }
 
         context.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
 
-        let r = Int(pixel[0])
-        let g = Int(pixel[1])
-        let b = Int(pixel[2])
-        let hex = String(format: "#%02X%02X%02X", r, g, b)
-        return (hex: hex, rgb: (r, g, b))
+        return (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+    }
+
+    static func hexString(_ rgb: (r: Int, g: Int, b: Int)) -> String {
+        String(format: "#%02X%02X%02X", rgb.r, rgb.g, rgb.b)
     }
 
     /// Update mouse coordinates and selection rect on all screen overlays.
@@ -1119,29 +1194,77 @@ public final class RegionSelectionCoordinator {
         )
     }
 
+    /// Where a finished live selection is captured: the target screen and the selection in its view coordinates
+    struct LiveCaptureTarget {
+        let screen: NSScreen
+        let primaryHeight: CGFloat
+        let displayID: CGDirectDisplayID
+        let selection: NSRect
+
+        var screenFrame: NSRect { screen.frame }
+        var isRegion: Bool { RegionSelectionCoordinator.isRegionRect(selection) }
+    }
+
+    static func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        CGPoint(x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0)
+    }
+
+    /// The screen containing a CG point, else the main (or first) screen, else a detached screen
+    static func captureScreen(containingCGPoint point: CGPoint) -> NSScreen {
+        screen(containingCGPoint: point) ?? NSScreen()
+    }
+
+    static func liveCaptureTarget(startCG: CGPoint, endCG: CGPoint, screen: NSScreen, primaryHeight: CGFloat) -> LiveCaptureTarget {
+        let frame = screen.frame
+        let selection = CaptureService.shared.normalizedRect(
+            from: localPoint(startCG, screenFrame: frame, primaryHeight: primaryHeight),
+            to: localPoint(endCG, screenFrame: frame, primaryHeight: primaryHeight)
+        )
+        return LiveCaptureTarget(screen: screen, primaryHeight: primaryHeight, displayID: displayID(of: screen), selection: selection)
+    }
+
+    /// Whether a selection rect (view coordinates) is large enough to count as a region rather than a click
+    static func isRegionRect(_ rect: NSRect) -> Bool {
+        rect.width >= minimumRegionSize && rect.height >= minimumRegionSize
+    }
+
+    /// A clicked window's bounds in view coordinates, clipped to the display; nil when there is none or it is a sliver
+    static func clickedWindowRect(_ bounds: CGRect?, screenFrame: NSRect, primaryHeight: CGFloat) -> NSRect? {
+        guard let bounds = bounds else { return nil }
+        let rect = localRect(bounds, screenFrame: screenFrame, primaryHeight: primaryHeight)
+            .intersection(NSRect(origin: .zero, size: screenFrame.size))
+        return isRegionRect(rect) ? rect : nil
+    }
+
+    /// Region reported to a region-selection caller: the clicked window, else the selection, else the whole display
+    static func regionRect(selection: NSRect, clickedWindowBounds: CGRect?, screenFrame: NSRect, primaryHeight: CGFloat) -> NSRect {
+        clickedWindowRect(clickedWindowBounds, screenFrame: screenFrame, primaryHeight: primaryHeight)
+            ?? (isRegionRect(selection) ? selection : NSRect(origin: .zero, size: screenFrame.size))
+    }
+
     /// On mouse release: hide overlays, take a clean screenshot of the display, and crop to selection.
-    private func performLiveCapture(startCG: NSPoint, endCG: NSPoint, clickedWindow: CaptureService.WindowInfo? = nil) {
-        let midX = (startCG.x + endCG.x) / 2.0
-        let midY = (startCG.y + endCG.y) / 2.0
-
-        let targetScreen = CaptureService.shared.screen(containingCGPoint: CGPoint(x: midX, y: midY))
-            ?? NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
-        let screenFrame = targetScreen.frame
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-
-        let localStart = NSPoint(
-            x: startCG.x - screenFrame.origin.x,
-            y: (primaryHeight - startCG.y) - screenFrame.origin.y
-        )
-        let localEnd = NSPoint(
-            x: endCG.x - screenFrame.origin.x,
-            y: (primaryHeight - endCG.y) - screenFrame.origin.y
+    func performLiveCapture(startCG: NSPoint, endCG: NSPoint, clickedWindow: CaptureService.WindowInfo? = nil) {
+        let target = Self.liveCaptureTarget(
+            startCG: startCG,
+            endCG: endCG,
+            screen: Self.captureScreen(containingCGPoint: Self.midpoint(startCG, endCG)),
+            primaryHeight: Self.primaryScreenHeight(fallback: 0)
         )
 
-        let selRect = normalizedRect(from: localStart, to: localEnd)
-        let viewSize = screenFrame.size
+        hideOverlaysForCapture()
 
-        // Hide overlays immediately before screen capture
+        if let regHandler = regionCompletionHandler {
+            deliverRegion(target, clickedWindow: clickedWindow, to: regHandler)
+            return
+        }
+
+        runCapture(on: target.screen) { [weak self] in
+            self?.capture(target, clickedWindow: clickedWindow)
+        }
+    }
+
+    /// Hides the overlays immediately before the screen capture and gives the cursor back
+    private func hideOverlaysForCapture() {
         for panel in overlayPanels {
             panel.orderOut(nil)
         }
@@ -1149,104 +1272,115 @@ public final class RegionSelectionCoordinator {
 
         // Give the cursor back on release; the capture below never includes the live cursor
         showSystemCursor()
+    }
 
-        let displayID = (targetScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID)
-            ?? CGMainDisplayID()
+    private func deliverRegion(
+        _ target: LiveCaptureTarget,
+        clickedWindow: CaptureService.WindowInfo?,
+        to handler: (SelectedRegionInfo?) -> Void
+    ) {
+        regionCompletionHandler = nil
+        finish(with: nil)
+        let rect = Self.regionRect(
+            selection: target.selection,
+            clickedWindowBounds: clickedWindow?.bounds,
+            screenFrame: target.screenFrame,
+            primaryHeight: target.primaryHeight
+        )
+        handler(SelectedRegionInfo(rect: rect, screen: target.screen, displayID: target.displayID))
+    }
 
-        if let regHandler = regionCompletionHandler {
-            regionCompletionHandler = nil
-            finish(with: nil)
-            let fullRect = NSRect(origin: .zero, size: screenFrame.size)
-            var chosenRect = (selRect.width >= 6 && selRect.height >= 6) ? selRect : fullRect
-            if let window = clickedWindow {
-                // A clicked window selects its bounds, clipped to the display the click landed on
-                let windowRect = NSRect(
-                    x: window.bounds.minX - screenFrame.origin.x,
-                    y: (primaryHeight - window.bounds.maxY) - screenFrame.origin.y,
-                    width: window.bounds.width,
-                    height: window.bounds.height
-                ).intersection(fullRect)
-                if windowRect.width >= 6 && windowRect.height >= 6 {
-                    chosenRect = windowRect
-                }
-            }
-            regHandler(SelectedRegionInfo(rect: chosenRect, screen: targetScreen, displayID: displayID))
+    /// Area captures with a delay run after a countdown; everything else captures right away
+    static func usesCountdown(delay: Int, mode: CaptureOverlayMode) -> Bool {
+        delay > 0 && mode == .area
+    }
+
+    private func runCapture(on screen: NSScreen, _ captureAction: @escaping () -> Void) {
+        guard Self.usesCountdown(delay: activeDelaySeconds, mode: activeMode) else {
+            captureAction()
             return
         }
+        releaseInputForCountdown()
+        startCountdown(activeDelaySeconds, screen, captureAction, { [weak self] in
+            self?.finish(with: nil)
+        })
+    }
 
-        let delay = self.activeDelaySeconds
-        let isRegion = (selRect.width >= 6 && selRect.height >= 6)
+    /// Removes the event tap, hotkeys and key monitor and restores the system cursor so the user can
+    /// interact freely during the countdown
+    private func releaseInputForCountdown() {
+        removeHotKeys()
+        removeEventTap()
+        removeLocalKeyMonitor()
+        showSystemCursor()
+        NSCursor.unhide()
+        NSCursor.arrow.set()
+        CGDisplayShowCursor(kCGNullDirectDisplay)
+    }
 
-        let captureAction = { [weak self] in
-            guard let self = self else { return }
-            if !isRegion, let window = clickedWindow {
-                let isOCR = self.activeMode == .ocr
-                CaptureManager.shared.lastCapture = LastCaptureRecord(
-                    mode: .window(windowID: window.id, screenFrame: screenFrame, isOCR: isOCR)
-                )
-                // The cursor is never composited into OCR input
-                let image = isOCR
-                    ? CaptureService.shared.captureWindow(window.id)
-                    : CaptureService.shared.captureWindowWithCursor(window.id, includeCursor: AppSettings.shared.includeCursor)
-                if image == nil {
-                    NSLog("Window capture failed for window %u", window.id)
-                }
-                // Never substitute a full-display image for a failed window capture
-                self.finish(with: image)
-            } else if isRegion {
-                let mode: LastCaptureRecord.Mode = (self.activeMode == .ocr)
-                    ? .ocr(rect: selRect, screenFrame: screenFrame, displayID: displayID)
-                    : .region(rect: selRect, screenFrame: screenFrame, displayID: displayID)
-                CaptureManager.shared.lastCapture = LastCaptureRecord(mode: mode)
-                var cropped = CaptureService.shared.captureRegion(displayID: displayID, selRect: selRect, in: viewSize)
-                if AppSettings.shared.includeCursor, let validCrop = cropped {
-                    cropped = CaptureService.shared.compositeCursor(
-                        on: validCrop,
-                        screen: targetScreen,
-                        cropRect: selRect
-                    )
-                }
-                if cropped == nil {
-                    NSLog("Region capture failed for selection %@", NSStringFromRect(selRect))
-                }
-                // Never substitute a full-display image for a failed region capture
-                self.finish(with: cropped)
-            } else {
-                let fullDisplayRect = NSRect(origin: .zero, size: screenFrame.size)
-                let mode: LastCaptureRecord.Mode = (self.activeMode == .ocr)
-                    ? .ocr(rect: fullDisplayRect, screenFrame: screenFrame, displayID: displayID)
-                    : .fullscreen
-                CaptureManager.shared.lastCapture = LastCaptureRecord(mode: mode)
-                // Click without drag captures full display
-                var fullImage = CGDisplayCreateImage(displayID)
-                if AppSettings.shared.includeCursor, let validFull = fullImage {
-                    fullImage = CaptureService.shared.compositeCursor(on: validFull, screen: targetScreen)
-                }
-                self.finish(with: fullImage)
-            }
+    /// A real drag captures the region; a click captures the clicked window, else the whole display
+    func capture(_ target: LiveCaptureTarget, clickedWindow: CaptureService.WindowInfo?) {
+        if target.isRegion {
+            captureSelectedRegion(target)
+            return
         }
-
-        if delay > 0 && activeMode == .area {
-            // Remove event tap, hotkeys, and restore system mouse cursor so the user can interact freely during countdown
-            removeHotKeys()
-            removeEventTap()
-            if let monitor = localKeyDownMonitor {
-                NSEvent.removeMonitor(monitor)
-                localKeyDownMonitor = nil
-            }
-            showSystemCursor()
-            NSCursor.unhide()
-            NSCursor.arrow.set()
-            CGDisplayShowCursor(kCGNullDirectDisplay)
-
-            CountdownHUDController.shared.startCountdown(seconds: delay, screen: targetScreen, onComplete: {
-                captureAction()
-            }, onCancel: { [weak self] in
-                self?.finish(with: nil)
-            })
-        } else {
-            captureAction()
+        guard let window = clickedWindow else {
+            captureFullDisplay(target)
+            return
         }
+        captureClickedWindow(window, target: target)
+    }
+
+    private func captureClickedWindow(_ window: CaptureService.WindowInfo, target: LiveCaptureTarget) {
+        let isOCR = activeMode == .ocr
+        recordLastCapture(LastCaptureRecord(mode: .window(windowID: window.id, screenFrame: target.screenFrame, isOCR: isOCR)))
+        let image = windowCaptureImage(window.id, isOCR: isOCR)
+        if image == nil {
+            NSLog("Window capture failed for window %u", window.id)
+        }
+        // Never substitute a full-display image for a failed window capture
+        finish(with: image)
+    }
+
+    /// The cursor is never composited into OCR input
+    private func windowCaptureImage(_ windowID: CGWindowID, isOCR: Bool) -> CGImage? {
+        isOCR ? captureWindowImage(windowID) : captureWindowImageWithCursor(windowID, includeCursor())
+    }
+
+    private func captureSelectedRegion(_ target: LiveCaptureTarget) {
+        recordLastCapture(LastCaptureRecord(mode: Self.regionRecordMode(isOCR: activeMode == .ocr, target)))
+        let image = captureRegionImage(target.displayID, target.selection, target.screenFrame.size)
+            .flatMap { cursorComposited($0, on: target.screen, cropRect: target.selection) }
+        if image == nil {
+            NSLog("Region capture failed for selection %@", NSStringFromRect(target.selection))
+        }
+        // Never substitute a full-display image for a failed region capture
+        finish(with: image)
+    }
+
+    /// Click without drag captures the full display
+    private func captureFullDisplay(_ target: LiveCaptureTarget) {
+        recordLastCapture(LastCaptureRecord(mode: Self.fullDisplayRecordMode(isOCR: activeMode == .ocr, target)))
+        let image = fullDisplayImage(target.displayID)
+            .flatMap { cursorComposited($0, on: target.screen, cropRect: nil) }
+        finish(with: image)
+    }
+
+    /// The image with the cursor composited when the setting asks for it
+    private func cursorComposited(_ image: CGImage, on screen: NSScreen, cropRect: NSRect?) -> CGImage? {
+        includeCursor() ? compositeCursor(image, screen, cropRect) : image
+    }
+
+    static func regionRecordMode(isOCR: Bool, _ target: LiveCaptureTarget) -> LastCaptureRecord.Mode {
+        isOCR
+            ? .ocr(rect: target.selection, screenFrame: target.screenFrame, displayID: target.displayID)
+            : .region(rect: target.selection, screenFrame: target.screenFrame, displayID: target.displayID)
+    }
+
+    static func fullDisplayRecordMode(isOCR: Bool, _ target: LiveCaptureTarget) -> LastCaptureRecord.Mode {
+        isOCR
+            ? .ocr(rect: NSRect(origin: .zero, size: target.screenFrame.size), screenFrame: target.screenFrame, displayID: target.displayID)
+            : .fullscreen
     }
 
     // MARK: - HotKey Handling (Escape & Tab)
@@ -1449,9 +1583,17 @@ final class RegionSelectionView: NSView {
     /// y == bounds.maxY) is inside; the right column and bottom row belong to the neighbouring display, which
     /// matters because a drag's current point is sent to every screen's overlay unclipped.
     func containsPoint(_ pt: NSPoint) -> Bool {
-        !bounds.isEmpty &&
-        pt.x >= bounds.minX && pt.x < bounds.maxX &&
-        pt.y > bounds.minY && pt.y <= bounds.maxY
+        !bounds.isEmpty && Self.isWithinColumns(pt.x, of: bounds) && Self.isWithinRows(pt.y, of: bounds)
+    }
+
+    /// x in [minX, maxX)
+    static func isWithinColumns(_ x: CGFloat, of rect: NSRect) -> Bool {
+        x >= rect.minX && x < rect.maxX
+    }
+
+    /// y in (minY, maxY]: AppKit rows of the half-open CG range
+    static func isWithinRows(_ y: CGFloat, of rect: NSRect) -> Bool {
+        y > rect.minY && y <= rect.maxY
     }
 
     /// Triggers a repaint of the color picker loupe and badge when the underlying live screen changes
@@ -1560,14 +1702,17 @@ final class RegionSelectionView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        drawMode(in: context)
+    }
 
+    private func drawMode(in context: CGContext) {
         switch mode {
-        case .area, .ocr:
-            drawAreaAndOCR(in: context, isOCR: mode == .ocr)
         case .ruler:
             drawRuler(in: context)
         case .colorPicker:
             drawColorPicker(in: context)
+        default: // .area, .ocr
+            drawAreaAndOCR(in: context, isOCR: mode == .ocr)
         }
     }
 
@@ -2028,62 +2173,68 @@ final class RegionSelectionView: NSView {
         context.setLineWidth(circleStrokeWidth)
         context.strokeEllipse(in: circleRect)
 
+        drawCrosshairArms(cx: cx, cy: cy, lineHalf: lineHalf, strokeWidth: crosshairStrokeWidth, in: context)
+
+        context.restoreGState()
+    }
+
+    struct CrosshairArm {
+        let outer: CGPoint
+        let inner: CGPoint
+        let strokeRect: CGRect
+        let casingRect: CGRect
+    }
+
+    /// Gradient-cased crosshair arms (needs both gradients)
+    private func drawCrosshairArms(cx: CGFloat, cy: CGFloat, lineHalf: CGFloat, strokeWidth: CGFloat, in context: CGContext) {
+        guard let casingGradient = Self.crosshairCasingGradient,
+              let strokeGradient = Self.crosshairStrokeGradient else { return }
+        let arms = Self.crosshairArms(cx: cx, cy: cy, lineHalf: lineHalf, strokeWidth: strokeWidth)
+        Self.drawArms(arms, clip: \.casingRect, gradient: casingGradient, in: context)
+        Self.drawArms(arms, clip: \.strokeRect, gradient: strokeGradient, in: context)
+    }
+
+    /// Left, right, bottom and top arms around (cx, cy), leaving a small gap at the centre
+    static func crosshairArms(cx: CGFloat, cy: CGFloat, lineHalf: CGFloat, strokeWidth crosshairStrokeWidth: CGFloat) -> [CrosshairArm] {
         let centerGap: CGFloat = 0.5
         let armLength = lineHalf - centerGap
         let casingWidth = crosshairStrokeWidth + 1.8
+        return [
+            CrosshairArm(
+                outer: CGPoint(x: cx - lineHalf, y: cy),
+                inner: CGPoint(x: cx - centerGap, y: cy),
+                strokeRect: CGRect(x: cx - lineHalf, y: cy - crosshairStrokeWidth / 2.0, width: armLength, height: crosshairStrokeWidth),
+                casingRect: CGRect(x: cx - lineHalf, y: cy - casingWidth / 2.0, width: armLength, height: casingWidth)
+            ),
+            CrosshairArm(
+                outer: CGPoint(x: cx + lineHalf, y: cy),
+                inner: CGPoint(x: cx + centerGap, y: cy),
+                strokeRect: CGRect(x: cx + centerGap, y: cy - crosshairStrokeWidth / 2.0, width: armLength, height: crosshairStrokeWidth),
+                casingRect: CGRect(x: cx + centerGap, y: cy - casingWidth / 2.0, width: armLength, height: casingWidth)
+            ),
+            CrosshairArm(
+                outer: CGPoint(x: cx, y: cy - lineHalf),
+                inner: CGPoint(x: cx, y: cy - centerGap),
+                strokeRect: CGRect(x: cx - crosshairStrokeWidth / 2.0, y: cy - lineHalf, width: crosshairStrokeWidth, height: armLength),
+                casingRect: CGRect(x: cx - casingWidth / 2.0, y: cy - lineHalf, width: casingWidth, height: armLength)
+            ),
+            CrosshairArm(
+                outer: CGPoint(x: cx, y: cy + lineHalf),
+                inner: CGPoint(x: cx, y: cy + centerGap),
+                strokeRect: CGRect(x: cx - crosshairStrokeWidth / 2.0, y: cy + centerGap, width: crosshairStrokeWidth, height: armLength),
+                casingRect: CGRect(x: cx - casingWidth / 2.0, y: cy + centerGap, width: casingWidth, height: armLength)
+            )
+        ]
+    }
 
-        if let casingGradient = Self.crosshairCasingGradient,
-           let strokeGradient = Self.crosshairStrokeGradient {
-            struct CrosshairArm {
-                let outer: CGPoint
-                let inner: CGPoint
-                let strokeRect: CGRect
-                let casingRect: CGRect
-            }
-
-            let arms: [CrosshairArm] = [
-                CrosshairArm(
-                    outer: CGPoint(x: cx - lineHalf, y: cy),
-                    inner: CGPoint(x: cx - centerGap, y: cy),
-                    strokeRect: CGRect(x: cx - lineHalf, y: cy - crosshairStrokeWidth / 2.0, width: armLength, height: crosshairStrokeWidth),
-                    casingRect: CGRect(x: cx - lineHalf, y: cy - casingWidth / 2.0, width: armLength, height: casingWidth)
-                ),
-                CrosshairArm(
-                    outer: CGPoint(x: cx + lineHalf, y: cy),
-                    inner: CGPoint(x: cx + centerGap, y: cy),
-                    strokeRect: CGRect(x: cx + centerGap, y: cy - crosshairStrokeWidth / 2.0, width: armLength, height: crosshairStrokeWidth),
-                    casingRect: CGRect(x: cx + centerGap, y: cy - casingWidth / 2.0, width: armLength, height: casingWidth)
-                ),
-                CrosshairArm(
-                    outer: CGPoint(x: cx, y: cy - lineHalf),
-                    inner: CGPoint(x: cx, y: cy - centerGap),
-                    strokeRect: CGRect(x: cx - crosshairStrokeWidth / 2.0, y: cy - lineHalf, width: crosshairStrokeWidth, height: armLength),
-                    casingRect: CGRect(x: cx - casingWidth / 2.0, y: cy - lineHalf, width: casingWidth, height: armLength)
-                ),
-                CrosshairArm(
-                    outer: CGPoint(x: cx, y: cy + lineHalf),
-                    inner: CGPoint(x: cx, y: cy + centerGap),
-                    strokeRect: CGRect(x: cx - crosshairStrokeWidth / 2.0, y: cy + centerGap, width: crosshairStrokeWidth, height: armLength),
-                    casingRect: CGRect(x: cx - casingWidth / 2.0, y: cy + centerGap, width: casingWidth, height: armLength)
-                )
-            ]
-
-            for arm in arms {
-                context.saveGState()
-                context.clip(to: arm.casingRect)
-                context.drawLinearGradient(casingGradient, start: arm.outer, end: arm.inner, options: [])
-                context.restoreGState()
-            }
-
-            for arm in arms {
-                context.saveGState()
-                context.clip(to: arm.strokeRect)
-                context.drawLinearGradient(strokeGradient, start: arm.outer, end: arm.inner, options: [])
-                context.restoreGState()
-            }
+    /// Draws `gradient` along each arm, clipped to the arm's rect at `clip`
+    private static func drawArms(_ arms: [CrosshairArm], clip: KeyPath<CrosshairArm, CGRect>, gradient: CGGradient, in context: CGContext) {
+        for arm in arms {
+            context.saveGState()
+            context.clip(to: arm[keyPath: clip])
+            context.drawLinearGradient(gradient, start: arm.outer, end: arm.inner, options: [])
+            context.restoreGState()
         }
-
-        context.restoreGState()
     }
 
     // MARK: - Live Numbers Rendering

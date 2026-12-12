@@ -23,6 +23,15 @@ enum RegionSelectionTests {
         testRunner("RegionSelection - Badge placement") { testBadgePlacement() }
         testRunner("RegionSelection - Loupe layout and readout") { testLoupe() }
         testRunner("RegionSelection - Area, OCR, ruler and picker rendering") { testRendering() }
+        testRunner("RegionSelection - Tap event dispatch") { testTapDispatch() }
+        testRunner("RegionSelection - Tap gestures (drag, ruler, picker)") { testTapGestures() }
+        testRunner("RegionSelection - Window click decision") { testWindowClickDecision() }
+        testRunner("RegionSelection - Live capture region geometry") { testLiveCaptureGeometry() }
+        testRunner("RegionSelection - Live capture delivers selected region") { testLiveCaptureRegionHandler() }
+        testRunner("RegionSelection - Live capture of region, window and display") { testLiveCaptureKinds() }
+        testRunner("RegionSelection - Live capture countdown") { testLiveCaptureCountdown() }
+        testRunner("RegionSelection - Pixel and patch helpers") { testPixelHelpers() }
+        testRunner("RegionSelection - View hit testing") { testViewContainsPoint() }
     }
 
     // MARK: - Helpers
@@ -49,6 +58,12 @@ enum RegionSelectionTests {
     }
 
     private final class Recorder {
+        var lastCaptures: [LastCaptureRecord] = []
+        var windowCaptures: [(id: CGWindowID, includeCursor: Bool?)] = []
+        var regionCaptures: [(CGDirectDisplayID, NSRect, NSSize)] = []
+        var composites: [NSRect?] = []
+        var countdowns: [(seconds: Int, onComplete: () -> Void, onCancel: () -> Void)] = []
+        var windowListQueries = 0
         var pasteboard: [String] = []
         var notifications: [String] = []
         var windowListRects: [CGRect] = []
@@ -67,7 +82,22 @@ enum RegionSelectionTests {
         let savedLive = (c.liveStartPoint, c.liveCurrentPoint, c.liveIsDragging, c.sessionWindows,
                          c.sessionWindowsFetchedAt, c.isFullDisplayModifierHeld, c.lastMouseColorSampleTime)
         let savedPanels = (c.overlayPanels, c.panelPool, c.screenSnapshots, c.sessionPrimaryHeight)
+        let savedCapture = (c.captureWindowImage, c.captureWindowImageWithCursor, c.captureRegionImage, c.compositeCursor,
+                            c.includeCursor, c.recordLastCapture, c.startCountdown, c.onScreenWindows)
+        let savedSession = (c.completionHandler, c.regionCompletionHandler, c.activeDelaySeconds, c.fullDisplayModifier)
         let recorder = Recorder()
+        c.captureWindowImage = { id in recorder.windowCaptures.append((id, nil)); return nil }
+        c.captureWindowImageWithCursor = { id, cursor in recorder.windowCaptures.append((id, cursor)); return nil }
+        c.captureRegionImage = { id, rect, size in recorder.regionCaptures.append((id, rect, size)); return nil }
+        c.compositeCursor = { image, _, crop in recorder.composites.append(crop); return image }
+        c.includeCursor = { false }
+        c.recordLastCapture = { recorder.lastCaptures.append($0) }
+        c.startCountdown = { seconds, _, done, cancel in recorder.countdowns.append((seconds, done, cancel)) }
+        c.onScreenWindows = { recorder.windowListQueries += 1; return [] }
+        c.completionHandler = nil
+        c.regionCompletionHandler = nil
+        c.activeDelaySeconds = 0
+        c.fullDisplayModifier = .maskAlternate
         c.windowListImage = { rect in recorder.windowListRects.append(rect); return nil }
         c.displayRectImage = { id, rect in recorder.displayRequests.append((id, rect)); return nil }
         c.fullDisplayImage = { id in recorder.fullDisplayRequests.append(id); return nil }
@@ -102,6 +132,19 @@ enum RegionSelectionTests {
             c.panelPool = savedPanels.1
             c.screenSnapshots = savedPanels.2
             c.sessionPrimaryHeight = savedPanels.3
+            c.captureWindowImage = savedCapture.0
+            c.captureWindowImageWithCursor = savedCapture.1
+            c.captureRegionImage = savedCapture.2
+            c.compositeCursor = savedCapture.3
+            c.includeCursor = savedCapture.4
+            c.recordLastCapture = savedCapture.5
+            c.startCountdown = savedCapture.6
+            c.onScreenWindows = savedCapture.7
+            c.completionHandler = savedSession.0
+            c.regionCompletionHandler = savedSession.1
+            c.activeDelaySeconds = savedSession.2
+            c.fullDisplayModifier = savedSession.3
+            c.showSystemCursor()
             NSCursor.arrow.set()
         }
         body(c, recorder)
@@ -889,5 +932,362 @@ enum RegionSelectionTests {
             let black = render(picker).pixel(Int(layout.loupe.midX) - 3, Int(layout.loupe.midY) - 20)
             assert(black.a > 200 && black.r < 40 && black.g < 40, "No sample fills the loupe black, got \(black)")
         }
+    }
+
+    // MARK: - Tap events
+
+    private static func mouseEvent(_ type: CGEventType, at point: CGPoint, flags: CGEventFlags = []) -> CGEvent {
+        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)!
+        event.flags = flags
+        return event
+    }
+
+    private static func keyEvent(_ keyCode: CGKeyCode) -> CGEvent {
+        CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true)!
+    }
+
+    static func testTapDispatch() {
+        typealias C = RegionSelectionCoordinator
+        assert(C.isTapDisabledEvent(.tapDisabledByTimeout) && C.isTapDisabledEvent(.tapDisabledByUserInput), "Tap disable events")
+        assert(!C.isTapDisabledEvent(.mouseMoved), "Mouse moves are not tap disable events")
+
+        withCoordinator { c, _ in
+            let screen = self.screen
+            let point = CGPoint(x: screen.frame.minX + 40, y: 30)
+            let view = RegionSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size), screen: screen, mode: .area)
+            c.overlayPanels = [lightPanel(with: view)]
+            c.sessionPrimaryHeight = C.primaryScreenHeight(fallback: screen.frame.height)
+            c.sessionWindowsFetchedAt = ProcessInfo.processInfo.systemUptime + 1000
+            c.activeMode = .area
+
+            assert(!c.handleTapEvent(type: .tapDisabledByTimeout, event: mouseEvent(.mouseMoved, at: point)), "Tap re-enable passes through")
+            assert(!c.handleTapEvent(type: .mouseMoved, event: mouseEvent(.mouseMoved, at: point)), "Idle coordinator passes events")
+            assert(c.liveCurrentPoint == nil, "Idle coordinator does not track the pointer")
+
+            c.isSelecting = true
+            let local = C.localPoint(point, screenFrame: screen.frame, primaryHeight: c.sessionPrimaryHeight)
+            assert(c.handleTapEvent(type: .mouseMoved, event: mouseEvent(.mouseMoved, at: point)), "Mouse moves are consumed")
+            assert(c.liveCurrentPoint == point && view.state.currentMousePoint == local, "Mouse move updates the pointer and overlay")
+            assert(c.isCursorHidden, "Mouse move during a session hides the cursor")
+            let dragged = CGPoint(x: point.x + 5, y: point.y + 5)
+            assert(c.handleTapEvent(type: .leftMouseDragged, event: mouseEvent(.leftMouseDragged, at: dragged)), "Drags are consumed")
+            assert(c.liveCurrentPoint == dragged, "Drag updates the pointer")
+
+            // Modifier changes are tracked and never swallowed
+            c.liveCurrentPoint = point
+            assert(!c.handleTapEvent(type: .flagsChanged, event: mouseEvent(.mouseMoved, at: point, flags: .maskAlternate)), "Flags pass through")
+            assert(c.isFullDisplayModifierHeld, "Holding the modifier is tracked")
+            assert(!c.handleFlagsChanged(.maskAlternate) && c.isFullDisplayModifierHeld, "Unchanged modifier is a no-op")
+            c.liveCurrentPoint = nil
+            assert(!c.handleFlagsChanged([]) && !c.isFullDisplayModifierHeld, "Releasing without a pointer is tracked")
+
+            for type: CGEventType in [.scrollWheel, .rightMouseUp, .otherMouseDown] {
+                assert(c.handleTapEvent(type: type, event: mouseEvent(.mouseMoved, at: point)), "Event \(type.rawValue) is swallowed")
+            }
+            assert(!c.handleTapEvent(type: .rightMouseDragged, event: mouseEvent(.mouseMoved, at: point)), "Unhandled types pass through")
+            assert(!c.handleTapEvent(type: .keyDown, event: keyEvent(0)), "Unhandled keys pass through")
+            assert(c.isSelecting, "None of these ends the session")
+            assert(c.handleTapEvent(type: .keyDown, event: keyEvent(53)), "Escape is consumed")
+            assert(!c.isSelecting, "Escape ends the session")
+
+            c.isSelecting = true
+            assert(c.handleTapEvent(type: .rightMouseDown, event: mouseEvent(.rightMouseDown, at: point)), "Right click is consumed")
+            assert(!c.isSelecting && !c.isCursorHidden, "Right click cancels and restores the cursor")
+        }
+    }
+
+    static func testTapGestures() {
+        typealias C = RegionSelectionCoordinator
+        withCoordinator { c, recorder in
+            let screen = self.screen
+            let start = CGPoint(x: screen.frame.minX + 10, y: 10)
+            let end = CGPoint(x: screen.frame.minX + 110, y: 60)
+            c.sessionWindowsFetchedAt = ProcessInfo.processInfo.systemUptime + 1000
+            c.isSelecting = true
+            c.activeMode = .ruler
+
+            // Release without a press does nothing
+            assert(c.handleTapEvent(type: .leftMouseUp, event: mouseEvent(.leftMouseUp, at: end)), "Stray release is consumed")
+            assert(c.isSelecting && recorder.pasteboard.isEmpty, "Stray release keeps the session")
+            assert(c.endLiveDrag() == nil, "No drag in progress")
+
+            assert(c.handleTapEvent(type: .leftMouseDown, event: mouseEvent(.leftMouseDown, at: start, flags: .maskAlternate)), "Press is consumed")
+            assert(c.liveIsDragging && c.liveStartPoint == start && c.liveCurrentPoint == start, "Press starts a drag")
+            assert(c.isFullDisplayModifierHeld, "Press reads the full-display modifier")
+            assert(c.handleTapEvent(type: .leftMouseUp, event: mouseEvent(.leftMouseUp, at: end)), "Release is consumed")
+            let measurement = C.rulerClipboardText(startCG: start, endCG: end)
+            assert(recorder.pasteboard == [measurement], "Ruler copies the measurement, got \(recorder.pasteboard)")
+            assert(recorder.notifications == ["Ruler copied: \(measurement)"], "Ruler shows a HUD, got \(recorder.notifications)")
+            assert(!c.isSelecting && !c.liveIsDragging && c.liveStartPoint == nil && c.liveCurrentPoint == nil, "Ruler ends the session")
+
+            // Color picker: press and release both copy the color
+            for type: CGEventType in [.leftMouseDown, .leftMouseUp] {
+                c.isSelecting = true
+                c.activeMode = .colorPicker
+                c.currentColorPickerValue = "#0A0B0C"
+                c.liveCurrentPoint = start
+                recorder.pasteboard = []
+                assert(c.handleTapEvent(type: type, event: mouseEvent(type, at: start)), "Picker click \(type.rawValue) is consumed")
+                assert(recorder.pasteboard == ["#0A0B0C"], "Picker click copies the color, got \(recorder.pasteboard)")
+                assert(!c.isSelecting && !c.liveIsDragging, "Picker click ends the session without a drag")
+            }
+
+            // Area: a click on a window captures that window
+            let window = CaptureService.WindowInfo(id: 21, bounds: CGRect(x: start.x - 5, y: start.y - 5, width: 50, height: 50))
+            c.onScreenWindows = { recorder.windowListQueries += 1; return [window] }
+            c.isSelecting = true
+            c.activeMode = .area
+            var delivered = 0
+            c.completionHandler = { _ in delivered += 1 }
+            _ = c.handleTapEvent(type: .leftMouseDown, event: mouseEvent(.leftMouseDown, at: start))
+            assert(!c.isFullDisplayModifierHeld, "Press without the modifier")
+            _ = c.handleTapEvent(type: .leftMouseUp, event: mouseEvent(.leftMouseUp, at: start))
+            assert(recorder.windowCaptures.map { $0.id } == [21], "A click captures the window under the pointer")
+            assert(delivered == 1 && !c.isSelecting, "Window capture finishes the session")
+        }
+    }
+
+    static func testWindowClickDecision() {
+        typealias C = RegionSelectionCoordinator
+        let a = CGPoint(x: 10, y: 10)
+        let near = CGPoint(x: 12, y: 300)
+        let far = CGPoint(x: 100, y: 100)
+        assert(C.isWindowClick(supportsWindowClick: true, a, near, modifierHeld: false), "Thin drag is a click")
+        assert(!C.isWindowClick(supportsWindowClick: false, a, a, modifierHeld: false), "Unsupported mode")
+        assert(!C.isWindowClick(supportsWindowClick: true, a, far, modifierHeld: false), "Region drag")
+        assert(!C.isWindowClick(supportsWindowClick: true, a, a, modifierHeld: true), "Full-display modifier")
+
+        withCoordinator { c, recorder in
+            let window = CaptureService.WindowInfo(id: 4, bounds: CGRect(x: 0, y: 0, width: 50, height: 50))
+            c.onScreenWindows = { recorder.windowListQueries += 1; return [window] }
+            c.activeMode = .area
+            assert(c.clickedWindow(start: a, end: a, flags: []) == window, "Click finds the window")
+            assert(c.clickedWindow(start: CGPoint(x: 80, y: 80), end: CGPoint(x: 80, y: 80), flags: []) == nil, "No window under the click")
+            assert(c.clickedWindow(start: a, end: a, flags: .maskAlternate) == nil, "Modifier captures the display")
+            assert(c.clickedWindow(start: a, end: far, flags: []) == nil, "A drag selects a region")
+            c.activeMode = .ocr
+            assert(c.clickedWindow(start: a, end: a, flags: []) == window, "OCR clicks windows too")
+            c.activeMode = .ruler
+            assert(c.clickedWindow(start: a, end: a, flags: []) == nil, "Ruler never clicks windows")
+            assert(recorder.windowListQueries == 3, "The window list is read only for window clicks")
+        }
+    }
+
+    // MARK: - Live capture
+
+    static func testLiveCaptureGeometry() {
+        typealias C = RegionSelectionCoordinator
+        let frame = NSRect(x: 1440, y: -200, width: 1920, height: 1080)
+        let full = NSRect(origin: .zero, size: frame.size)
+        let selection = NSRect(x: 10, y: 20, width: 100, height: 50)
+        assert(C.isRegionRect(selection) && !C.isRegionRect(NSRect(x: 0, y: 0, width: 5, height: 50)), "Region size threshold")
+        assert(!C.isRegionRect(NSRect(x: 0, y: 0, width: 50, height: 5)), "Both dimensions count")
+
+        assert(C.clickedWindowRect(nil, screenFrame: frame, primaryHeight: 900) == nil, "No window")
+        // CG window at x 1500, y 300 (top), 400x200: AppKit y = 900 - 500 = 400, local y = 400 + 200 = 600
+        let bounds = CGRect(x: 1500, y: 300, width: 400, height: 200)
+        assert(C.clickedWindowRect(bounds, screenFrame: frame, primaryHeight: 900) == NSRect(x: 60, y: 600, width: 400, height: 200), "Window mapped to view space")
+        let overhanging = CGRect(x: 1400, y: 300, width: 44, height: 200)
+        assert(C.clickedWindowRect(overhanging, screenFrame: frame, primaryHeight: 900) == nil, "Window clipped to a sliver is ignored")
+
+        assert(C.regionRect(selection: selection, clickedWindowBounds: bounds, screenFrame: frame, primaryHeight: 900).origin == NSPoint(x: 60, y: 600), "Window wins")
+        assert(C.regionRect(selection: selection, clickedWindowBounds: nil, screenFrame: frame, primaryHeight: 900) == selection, "Selection")
+        assert(C.regionRect(selection: .zero, clickedWindowBounds: overhanging, screenFrame: frame, primaryHeight: 900) == full, "Click selects the display")
+
+        assert(C.midpoint(CGPoint(x: 0, y: 10), CGPoint(x: 20, y: 30)) == CGPoint(x: 10, y: 20), "Midpoint")
+        assert(C.captureScreen(containingCGPoint: CGPoint(x: -100_000, y: 0)).frame == C.fallbackScreen()?.frame, "Off-screen falls back")
+
+        let screen = self.screen
+        let target = C.liveCaptureTarget(startCG: CGPoint(x: screen.frame.minX + 110, y: 60), endCG: CGPoint(x: screen.frame.minX + 10, y: 10),
+                                         screen: screen, primaryHeight: 1000)
+        assert(target.selection == NSRect(x: 10, y: 940 - screen.frame.minY, width: 100, height: 50), "Selection in view space, got \(target.selection)")
+        assert(target.isRegion && target.displayID == C.displayID(of: screen) && target.screenFrame == screen.frame, "Target screen")
+
+        assert(C.usesCountdown(delay: 2, mode: .area), "Area delay counts down")
+        assert(!C.usesCountdown(delay: 0, mode: .area) && !C.usesCountdown(delay: 2, mode: .ocr), "No countdown")
+
+        let isOCR = C.regionRecordMode(isOCR: true, target)
+        assert(isOCR == .ocr(rect: target.selection, screenFrame: screen.frame, displayID: target.displayID), "OCR region record")
+        assert(C.fullDisplayRecordMode(isOCR: false, target) == .fullscreen, "Full display record")
+        assert(C.fullDisplayRecordMode(isOCR: true, target) == .ocr(rect: NSRect(origin: .zero, size: screen.frame.size),
+                                                                     screenFrame: screen.frame, displayID: target.displayID), "OCR full display record")
+    }
+
+    /// Start and end of a 100x50 pt drag on the first screen, and the target it captures
+    private static func liveDrag() -> (start: CGPoint, end: CGPoint, target: RegionSelectionCoordinator.LiveCaptureTarget) {
+        typealias C = RegionSelectionCoordinator
+        let frame = screen.frame
+        let start = CGPoint(x: frame.minX + 10, y: 10)
+        let end = CGPoint(x: frame.minX + 110, y: 60)
+        let target = C.liveCaptureTarget(startCG: start, endCG: end,
+                                         screen: C.captureScreen(containingCGPoint: C.midpoint(start, end)),
+                                         primaryHeight: C.primaryScreenHeight(fallback: 0))
+        return (start, end, target)
+    }
+
+    static func testLiveCaptureRegionHandler() {
+        withCoordinator { c, recorder in
+            let drag = liveDrag()
+            let target = drag.target
+            var infos: [SelectedRegionInfo?] = []
+            let panel = lightPanel(with: makeView())
+            c.overlayPanels = [panel]
+            c.isSelecting = true
+            c.regionCompletionHandler = { infos.append($0) }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.end)
+            assert(infos.count == 1 && infos[0]?.rect == target.selection, "Drag delivers the selection, got \(String(describing: infos.first))")
+            assert(infos[0]?.displayID == target.displayID && infos[0]?.screen.frame == target.screenFrame, "Selection names the display")
+            assert(!c.isSelecting && c.regionCompletionHandler == nil, "Session finished, handler consumed")
+            assert(recorder.regionCaptures.isEmpty && recorder.lastCaptures.isEmpty, "Region selection captures nothing")
+            assert(!panel.isVisible, "Overlays are hidden")
+
+            // Click on a window: the window bounds
+            let window = CaptureService.WindowInfo(id: 9, bounds: CGRect(x: drag.start.x, y: 100, width: 300, height: 200))
+            c.isSelecting = true
+            c.regionCompletionHandler = { infos.append($0) }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start, clickedWindow: window)
+            let expected = RegionSelectionCoordinator.clickedWindowRect(window.bounds, screenFrame: target.screenFrame, primaryHeight: target.primaryHeight)
+            assert(infos.count == 2 && infos[1]?.rect == expected && expected != nil, "Click selects the window")
+
+            // Click on nothing: the whole display
+            c.isSelecting = true
+            c.regionCompletionHandler = { infos.append($0) }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start)
+            assert(infos.count == 3 && infos[2]?.rect == NSRect(origin: .zero, size: target.screenFrame.size), "Click selects the display")
+        }
+    }
+
+    static func testLiveCaptureKinds() {
+        withCoordinator { c, recorder in
+            let drag = liveDrag()
+            let target = drag.target
+            let image = solidImage(width: 2, height: 2, color: (1, 1, 1))
+            var delivered: [CGImage?] = []
+            func begin(_ mode: CaptureOverlayMode) {
+                c.isSelecting = true
+                c.activeMode = mode
+                c.completionHandler = { delivered.append($0) }
+            }
+            let window = CaptureService.WindowInfo(id: 7, bounds: CGRect(x: drag.start.x, y: 0, width: 300, height: 200))
+
+            // Region with cursor: the window click is ignored for a real drag
+            begin(.area)
+            c.includeCursor = { true }
+            c.captureRegionImage = { id, rect, size in recorder.regionCaptures.append((id, rect, size)); return image }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.end, clickedWindow: window)
+            assert(recorder.regionCaptures.count == 1, "Region captured once")
+            if let request = recorder.regionCaptures.first {
+                assert(request.0 == target.displayID && request.1 == target.selection && request.2 == target.screenFrame.size, "Region request")
+            }
+            assert(recorder.composites == [target.selection], "Cursor composited onto the crop")
+            assert(delivered.count == 1 && delivered[0] === image && !c.isSelecting, "Region image delivered")
+            assert(recorder.lastCaptures.map { $0.mode } == [.region(rect: target.selection, screenFrame: target.screenFrame, displayID: target.displayID)], "Region recorded")
+            assert(recorder.windowCaptures.isEmpty, "No window capture for a drag")
+
+            // OCR region that fails: no cursor, nil delivered
+            begin(.ocr)
+            c.includeCursor = { false }
+            c.captureRegionImage = { _, _, _ in nil }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.end)
+            assert(delivered.count == 2 && delivered[1] == nil, "Failed region delivers nil")
+            assert(recorder.lastCaptures.last?.mode == .ocr(rect: target.selection, screenFrame: target.screenFrame, displayID: target.displayID), "OCR region recorded")
+            assert(recorder.composites.count == 1, "No cursor without the setting")
+
+            // Window clicks: area includes the cursor setting, OCR never does
+            begin(.area)
+            c.includeCursor = { true }
+            c.captureWindowImageWithCursor = { id, cursor in recorder.windowCaptures.append((id, cursor)); return image }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start, clickedWindow: window)
+            assert(recorder.windowCaptures.count == 1 && recorder.windowCaptures[0].id == 7 && recorder.windowCaptures[0].includeCursor == true, "Area window capture")
+            assert(delivered.count == 3 && delivered[2] === image, "Window image delivered")
+            assert(recorder.lastCaptures.last?.mode == .window(windowID: 7, screenFrame: target.screenFrame, isOCR: false), "Window recorded")
+            begin(.ocr)
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start, clickedWindow: window)
+            assert(recorder.windowCaptures.count == 2 && recorder.windowCaptures[1].includeCursor == nil, "OCR window capture has no cursor")
+            assert(delivered.count == 4 && delivered[3] == nil, "Failed window capture delivers nil")
+            assert(recorder.lastCaptures.last?.mode == .window(windowID: 7, screenFrame: target.screenFrame, isOCR: true), "OCR window recorded")
+
+            // Click on nothing: the full display
+            begin(.area)
+            c.fullDisplayImage = { id in recorder.fullDisplayRequests.append(id); return image }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start)
+            assert(recorder.fullDisplayRequests == [target.displayID], "Full display captured")
+            assert(recorder.composites.count == 2 && recorder.composites[1] == nil, "Cursor composited onto the whole display")
+            assert(delivered.count == 5 && delivered[4] === image, "Display image delivered")
+            assert(recorder.lastCaptures.last?.mode == .fullscreen, "Fullscreen recorded")
+            begin(.ocr)
+            c.fullDisplayImage = { _ in nil }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start)
+            assert(delivered.count == 6 && delivered[5] == nil && recorder.composites.count == 2, "Failed display capture delivers nil")
+            assert(recorder.lastCaptures.last?.mode == C.fullDisplayRecordMode(isOCR: true, target), "OCR display recorded")
+        }
+    }
+
+    private typealias C = RegionSelectionCoordinator
+
+    static func testLiveCaptureCountdown() {
+        withCoordinator { c, recorder in
+            let drag = liveDrag()
+            let image = solidImage(width: 2, height: 2, color: (0, 0, 0))
+            c.fullDisplayImage = { _ in image }
+            var delivered: [CGImage?] = []
+            c.isSelecting = true
+            c.activeMode = .area
+            c.activeDelaySeconds = 3
+            c.completionHandler = { delivered.append($0) }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start)
+            assert(recorder.countdowns.map { $0.seconds } == [3], "Countdown started with the delay")
+            assert(c.isSelecting && recorder.lastCaptures.isEmpty && delivered.isEmpty, "Capture waits for the countdown")
+            recorder.countdowns[0].onComplete()
+            assert(delivered.count == 1 && delivered[0] === image && !c.isSelecting, "Capture runs when the countdown ends")
+            assert(c.activeDelaySeconds == 0, "Delay reset")
+
+            c.isSelecting = true
+            c.activeDelaySeconds = 2
+            c.completionHandler = { delivered.append($0) }
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start)
+            recorder.countdowns[1].onCancel()
+            assert(!c.isSelecting && delivered.count == 2 && delivered[1] == nil, "Cancelled countdown captures nothing")
+            assert(recorder.lastCaptures.count == 1, "Nothing recorded on cancel")
+
+            c.isSelecting = true
+            c.activeMode = .ocr
+            c.activeDelaySeconds = 2
+            c.performLiveCapture(startCG: drag.start, endCG: drag.start)
+            assert(recorder.countdowns.count == 2 && recorder.lastCaptures.count == 2, "OCR captures immediately")
+        }
+    }
+
+    // MARK: - Pixel helpers
+
+    static func testPixelHelpers() {
+        let image = solidImage(width: 3, height: 3, color: (0, 0, 1))
+        assert(C.visiblePart(of: image, cropRect: CGRect(x: 50, y: 50, width: 9, height: 9), imageBounds: CGRect(x: 0, y: 0, width: 3, height: 3)) == nil, "Disjoint crop")
+        let part = C.visiblePart(of: image, cropRect: CGRect(x: -4, y: -4, width: 9, height: 9), imageBounds: CGRect(x: 0, y: 0, width: 3, height: 3))
+        assert(part?.rect == CGRect(x: 0, y: 0, width: 3, height: 3) && part?.image.width == 3, "Visible part of an edge crop")
+
+        let pdfData = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 4, height: 4)
+        if let consumer = CGDataConsumer(data: pdfData as CFMutableData), let pdf = CGContext(consumer: consumer, mediaBox: &box, nil) {
+            assert(C.snapshot(of: pdf) == nil, "Contexts without a bitmap have no snapshot")
+        }
+        if let ctx = C.rgbaContext(width: 2, height: 1) {
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 1))
+            let snap = C.snapshot(of: ctx)
+            assert(snap?.bytes == [255, 0, 0, 255, 255, 0, 0, 255] && snap?.image.width == 2, "Bitmap snapshot bytes")
+        }
+
+        assert(C.pixelRGB(of: image).map { [$0.r, $0.g, $0.b] } == [0, 0, 255], "Pixel RGB of a blue image")
+    }
+
+    static func testViewContainsPoint() {
+        let view = makeView(width: 100, height: 50)
+        assert(view.containsPoint(NSPoint(x: 0, y: 50)), "Top-left corner (CG row 0) is inside")
+        assert(!view.containsPoint(NSPoint(x: 100, y: 25)), "Right column belongs to the neighbour")
+        assert(!view.containsPoint(NSPoint(x: -1, y: 25)), "Left of the view")
+        assert(!view.containsPoint(NSPoint(x: 50, y: 0)), "Bottom row belongs to the neighbour")
+        assert(!view.containsPoint(NSPoint(x: 50, y: 51)), "Above the view")
+        assert(!makeView(width: 0, height: 0).containsPoint(.zero), "Empty view contains nothing")
     }
 }
