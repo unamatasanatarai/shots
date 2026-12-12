@@ -610,5 +610,347 @@ enum PreferencesTests {
             content.onChooseFolder()
             assert(chose == 1)
         }
+
+        // MARK: - Lookup tables (threshold 4)
+
+        testRunner("Preferences - KeyCodes modifier table round trips") {
+            let all: [NSEvent.ModifierFlags] = [.control, .option, .shift, .command]
+            for mask in 0..<16 {
+                var flags: NSEvent.ModifierFlags = []
+                for (bit, flag) in all.enumerated() where mask & (1 << bit) != 0 {
+                    flags.insert(flag)
+                }
+                let carbon = KeyCodes.carbonModifiers(from: flags)
+                assert(KeyCodes.cocoaModifiers(from: carbon) == flags, "Round trip for mask \(mask)")
+                assert(KeyCodes.modifierSymbols(carbonMods: carbon) == KeyCodes.modifierSymbols(cocoaFlags: flags))
+            }
+            assert(KeyCodes.carbonModifiers(from: [.command]) == UInt32(cmdKey))
+            assert(KeyCodes.carbonModifiers(from: [.shift, .control]) == UInt32(shiftKey | controlKey))
+            assert(KeyCodes.carbonModifiers(from: [.capsLock, .function]) == 0, "Non-shortcut flags are dropped")
+            assert(KeyCodes.cocoaModifiers(from: UInt32(optionKey) | UInt32(alphaLock)) == [.option])
+            assert(KeyCodes.modifierSymbols(carbonMods: UInt32(cmdKey | shiftKey | optionKey | controlKey)) == "⌃⌥⇧⌘")
+            assert(KeyCodes.modifierTable.map(\.symbol) == ["⌃", "⌥", "⇧", "⌘"])
+        }
+
+        testRunner("Preferences - KeyCodes name and equivalent tables") {
+            assert(KeyCodes.keyNames.count == 26 + 10 + 11 + 18 + 14 + 20)
+            let letterCodes = [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+                               kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+                               kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+                               kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z]
+            let letters = letterCodes.map { KeyCodes.keyName(for: UInt16($0)) }.joined()
+            assert(letters == "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            let equivalents = letterCodes.map { KeyCodes.keyEquivalent(for: UInt16($0)) }.joined()
+            assert(equivalents == "abcdefghijklmnopqrstuvwxyz")
+            let digits = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6,
+                          kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+            assert(digits.map { KeyCodes.keyName(for: UInt16($0)) }.joined() == "0123456789")
+            assert(digits.map { KeyCodes.keyEquivalent(for: UInt16($0)) }.joined() == "0123456789")
+            let symbols = [kVK_ANSI_Equal, kVK_ANSI_Minus, kVK_ANSI_RightBracket, kVK_ANSI_LeftBracket, kVK_ANSI_Quote,
+                           kVK_ANSI_Semicolon, kVK_ANSI_Backslash, kVK_ANSI_Comma, kVK_ANSI_Slash, kVK_ANSI_Period,
+                           kVK_ANSI_Grave]
+            assert(symbols.map { KeyCodes.keyName(for: UInt16($0)) }.joined() == "=-][';\\,/.`")
+            assert(symbols.map { KeyCodes.keyEquivalent(for: UInt16($0)) }.joined() == "=-][';\\,/.`")
+            assert(KeyCodes.keyName(for: UInt16(kVK_ANSI_KeypadEnter)) == "Num Enter")
+            assert(KeyCodes.keyName(for: UInt16(kVK_ANSI_KeypadClear)) == "Num Clear")
+            assert(KeyCodes.keyName(for: UInt16(kVK_Space)) == "Space" && KeyCodes.keyName(for: UInt16(kVK_Return)) == "↩")
+            assert(KeyCodes.keyName(for: UInt16(kVK_ForwardDelete)) == "⌦" && KeyCodes.keyName(for: UInt16(kVK_PageDown)) == "⇟")
+            assert(KeyCodes.keyName(for: UInt16(kVK_F1)) == "F1" && KeyCodes.keyName(for: UInt16(kVK_F13)) == "F13")
+            assert(KeyCodes.keyName(for: KeyCodes.noKey) == "Key(65535)")
+
+            assert(KeyCodes.keyEquivalent(for: UInt16(kVK_Tab)) == "\t" && KeyCodes.keyEquivalent(for: UInt16(kVK_Space)) == " ")
+            assert(KeyCodes.keyEquivalent(for: UInt16(kVK_Delete)).utf16.first == UInt16(NSBackspaceCharacter))
+            assert(KeyCodes.keyEquivalent(for: UInt16(kVK_ForwardDelete)).utf16.first == UInt16(NSDeleteCharacter))
+            let fKeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
+            let fChars = [NSF1FunctionKey, NSF2FunctionKey, NSF3FunctionKey, NSF4FunctionKey, NSF5FunctionKey, NSF6FunctionKey,
+                          NSF7FunctionKey, NSF8FunctionKey, NSF9FunctionKey, NSF10FunctionKey, NSF11FunctionKey, NSF12FunctionKey]
+            assert(fKeys.map { KeyCodes.keyEquivalent(for: UInt16($0)).utf16.first.map(Int.init) } == fChars.map { Int($0) })
+            assert(KeyCodes.keyEquivalent(for: UInt16(kVK_F13)) == "", "F13 and above have no menu equivalent")
+            assert(KeyCodes.keyEquivalents.count == 65)
+        }
+
+        testRunner("Preferences - Settings enum tables cover every case") {
+            let flags = FullDisplayClickModifier.allCases.map(\.cgFlag)
+            assert(flags == [.maskAlternate, .maskCommand, .maskControl, .maskShift])
+            assert(FullDisplayClickModifier.shift.symbol == "⇧" && FullDisplayClickModifier.control.symbol == "⌃")
+            let speeds = ScrollingCaptureSpeed.allCases
+            assert(speeds.map(\.stepDelayMicroseconds) == [350_000, 200_000, 100_000])
+            assert(speeds.map(\.scrollDeltaPixels) == [60, 90, 120])
+            assert(speeds.map(\.displayName) == ["Slow", "Normal", "Fast"])
+            assert(speeds.allSatisfy { $0.detailDescription.contains("Pause") })
+            assert(PostCaptureAction.allCases.map(\.displayName).count == 3)
+            let snapshot = CaptureSettingsSnapshot(saveDirectoryPath: "", imageFormat: .png, copyToClipboard: true,
+                                                   jpgQuality: 0, scrollingCaptureSpeed: .fast)
+            assert(snapshot.jpgCompressionFactor == 0.01, "Quality 0 clamps to the minimum factor")
+        }
+
+        testRunner("Preferences - Post-capture action and clipboard flag stay in sync") {
+            let fixture = SettingsFixture()
+            let settings = fixture.settings!
+            let d = fixture.defaults
+            settings.postCaptureAction = .saveToDisk
+            assert(!settings.copyToClipboard && settings.saveToDisk && !settings.captureSnapshot.copyToClipboard)
+            assert(d.string(forKey: AppSettings.Keys.postCaptureAction) == "saveToDisk")
+            settings.postCaptureAction = .copyToClipboard
+            assert(settings.copyToClipboard && settings.saveToDisk, "Clipboard-only still saves to disk")
+            settings.postCaptureAction = .both
+            assert(settings.copyToClipboard)
+
+            settings.copyToClipboard = false
+            assert(settings.postCaptureAction == .saveToDisk && d.string(forKey: AppSettings.Keys.postCaptureAction) == "saveToDisk")
+            settings.copyToClipboard = true
+            assert(settings.postCaptureAction == .both && d.bool(forKey: AppSettings.Keys.copyToClipboard))
+            settings.copyToClipboard = true
+            assert(settings.postCaptureAction == .both, "An unchanged flag keeps the action")
+
+            settings.saveToDisk = false
+            assert(settings.saveToDisk && d.bool(forKey: AppSettings.Keys.saveToDisk), "Saving to disk cannot be turned off")
+            assert(settings.postCaptureAction == .both)
+        }
+
+        testRunner("Preferences - JPEG quality is clamped and mirrored") {
+            let fixture = SettingsFixture()
+            let settings = fixture.settings!
+            settings.jpgQuality = 500
+            assert(settings.jpgQuality == 100 && settings.captureSnapshot.jpgQuality == 100)
+            assert(fixture.defaults.integer(forKey: AppSettings.Keys.jpgQuality) == 100)
+            settings.jpgQuality = -3
+            assert(settings.jpgQuality == 1 && settings.jpgCompressionFactor == 0.01)
+            settings.jpgQuality = 65
+            assert(settings.jpgQuality == 65 && fixture.defaults.integer(forKey: AppSettings.Keys.jpgQuality) == 65)
+        }
+
+        // MARK: - Conflict detection
+
+        testRunner("Preferences - Conflict message finds the first clashing pair") {
+            let a: AppSettings.NamedShortcut = (name: "A", keyCode: 1, modifiers: 2)
+            let b: AppSettings.NamedShortcut = (name: "B", keyCode: 1, modifiers: 3)
+            let c: AppSettings.NamedShortcut = (name: "C", keyCode: 1, modifiers: 3)
+            let d: AppSettings.NamedShortcut = (name: "D", keyCode: 1, modifiers: 2)
+            assert(AppSettings.conflictMessage(in: []) == nil)
+            assert(AppSettings.conflictMessage(in: [a, b]) == nil, "Same key, other modifiers is no conflict")
+            assert(AppSettings.conflictMessage(in: [a, b, c]) == "Shortcut conflict between B and C.")
+            assert(AppSettings.conflictMessage(in: [a, b, c, d]) == "Shortcut conflict between A and D.",
+                   "The earliest shortcut's clash is reported first")
+            assert(AppSettings.isSameCombo(b, c) && !AppSettings.isSameCombo(a, b))
+        }
+
+        testRunner("Preferences - Conflict check uses assigned shortcuts only") {
+            let fixture = SettingsFixture()
+            let settings = fixture.settings!
+            assert(settings.assignedShortcuts().map(\.name) == AppSettings.hotkeySlots.map(\.name))
+            settings.clearShortcut(slot("Area"))
+            settings.clearShortcut(slot("Repeat"))
+            assert(settings.assignedShortcuts().map(\.name) == ["Fullscreen", "OCR", "Scrolling", "Ruler", "Color Picker"])
+            assert(!settings.isHotkeyConflict, "Two cleared shortcuts do not clash")
+
+            settings.setShortcut(slot("Color Picker"), keyCode: UInt16(kVK_ANSI_2), modifiers: cmdShift)
+            assert(settings.isHotkeyConflict && settings.hotkeyErrorMessage == "Shortcut conflict between Fullscreen and Color Picker.")
+            settings.globalHotkeysEnabled = false
+            assert(!settings.isHotkeyConflict && settings.hotkeyErrorMessage == nil, "Disabled hotkeys never conflict")
+            settings.globalHotkeysEnabled = true
+            assert(settings.isHotkeyConflict)
+            settings.resetShortcut(slot("Color Picker"))
+            assert(!settings.isHotkeyConflict && settings.hotkeyErrorMessage == nil)
+        }
+
+        // MARK: - Recorder actions
+
+        testRunner("Preferences - Recorder fixed keys and applied actions") {
+            assert(ShortcutRecorder.fixedKeyActions[UInt16(kVK_Escape)] == .cancel)
+            assert(ShortcutRecorder.fixedKeyActions.count == 3)
+            assert(ShortcutRecorder.keyAction(keyCode: UInt16(kVK_Escape), carbonMods: 0) == .cancel)
+            assert(ShortcutRecorder.keyAction(keyCode: UInt16(kVK_ForwardDelete), carbonMods: cmdShift) == .clear)
+
+            let fixture = SettingsFixture()
+            let settings = fixture.settings!
+            let spy = MonitorSpy()
+            let recorder = spy.makeRecorder(settings: settings)
+            recorder.apply(.passThrough, to: .ocr)
+            recorder.apply(.cancel, to: .ocr)
+            recorder.apply(.ignore, to: .ocr)
+            assert(settings.isDefaultShortcut(slot("OCR")), "Pass-through, cancel and ignore change nothing")
+            recorder.apply(.record(keyCode: UInt16(kVK_ANSI_J), modifiers: UInt32(controlKey)), to: .ocr)
+            assert(settings.ocrShortcutKeyCode == UInt16(kVK_ANSI_J) && settings.ocrShortcutModifiers == UInt32(controlKey))
+            recorder.apply(.clear, to: .ocr)
+            assert(!settings.isShortcutAssigned(slot("OCR")))
+
+            recorder.start(.ruler)
+            let right = mouseEvent(.rightMouseDown)
+            assert(recorder.handle(right, for: .ruler) === right && !recorder.isRecording)
+            assert(spy.removed == 1 && spy.resumed == 1)
+        }
+
+        // MARK: - App logo
+
+        testRunner("Preferences - App logo candidates") {
+            _ = NSApplication.shared
+            let drawn = NSImage(size: NSSize(width: 4, height: 4))
+            drawn.lockFocus()
+            NSColor.red.setFill()
+            NSRect(x: 0, y: 0, width: 4, height: 4).fill()
+            drawn.unlockFocus()
+            assert(PreferencesView.validImage(nil) == nil)
+            assert(PreferencesView.validImage(NSImage()) == nil, "An image without representations is not valid")
+            assert(PreferencesView.validImage(drawn) === drawn)
+
+            var tried: [Int] = []
+            let other = NSImage(size: NSSize(width: 1, height: 1))
+            let picked = PreferencesView.firstLogo(from: [
+                { tried.append(0); return nil },
+                { tried.append(1); return drawn },
+                { tried.append(2); return other }
+            ])
+            assert(picked === drawn && tried == [0, 1], "Candidates after the first hit are not tried")
+            assert(PreferencesView.firstLogo(from: [{ nil }]) == nil)
+            assert(PreferencesView.logoCandidates.count == 4)
+
+            let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("ShotsLogo-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let png = dir.appendingPathComponent("AppIcon.png")
+            let rep = NSBitmapImageRep(data: drawn.tiffRepresentation!)!
+            try rep.representation(using: .png, properties: [:])!.write(to: png)
+            assert(PreferencesView.fallbackFileLogo(path: png.path)?.size == NSSize(width: 4, height: 4))
+            assert(PreferencesView.fallbackFileLogo(path: dir.appendingPathComponent("missing.png").path) == nil)
+
+            let emptyDir = dir.appendingPathComponent("Empty.bundle", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+            assert(PreferencesView.bundleLogo(Bundle(url: emptyDir)!) == nil, "A bundle without AppIcon.png has no logo")
+            let iconDir = dir.appendingPathComponent("Icon.bundle", isDirectory: true)
+            try FileManager.default.createDirectory(at: iconDir, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: png, to: iconDir.appendingPathComponent("AppIcon.png"))
+            assert(PreferencesView.bundleLogo(Bundle(url: iconDir)!)?.size == NSSize(width: 4, height: 4))
+
+            let first = PreferencesView.loadAppLogo()
+            assert(PreferencesView.loadAppLogo() === first, "The logo is resolved once and cached")
+        }
+
+        // MARK: - Preferences window
+
+        testRunner("Preferences - Window closes on Escape") {
+            /// Runs `action` on a fresh window and returns how many times it started closing
+            @MainActor func closes(_ action: (PreferencesWindow) -> Void) -> Int {
+                let window = PreferencesWindow(contentRect: NSRect(x: 0, y: 0, width: 50, height: 50),
+                                               styleMask: [.titled, .closable], backing: .buffered, defer: true)
+                window.isReleasedWhenClosed = false
+                var count = 0
+                let token = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: nil) { _ in
+                    count += 1
+                }
+                action(window)
+                NotificationCenter.default.removeObserver(token)
+                return count
+            }
+
+            assert(closes { assert(!$0.performKeyEquivalent(with: keyEvent(kVK_ANSI_K, [.command]))) } == 0,
+                   "Other key equivalents go to NSWindow")
+            assert(closes { assert($0.performKeyEquivalent(with: keyEvent(kVK_Escape))) } == 1)
+            assert(closes { $0.keyDown(with: keyEvent(kVK_Escape)) } == 1)
+            assert(closes { $0.cancelOperation(nil) } == 1)
+        }
+
+        testRunner("Preferences - Window controller shows and polls permissions") {
+            var granted = false
+            var scheduled: [Timer] = []
+            var presented: [NSWindow] = []
+            let controller = PreferencesWindowController(
+                contentViewController: NSHostingController(rootView: Text("Preferences").frame(width: 480, height: 435)),
+                hasRequiredPermissions: { granted },
+                scheduleTimer: { scheduled.append($0) },
+                present: { presented.append($0) }
+            )
+            let window = controller.window!
+            assert(window.title == "Shots Preferences" && window is PreferencesWindow)
+            assert(window.frame.size.width == 480 && window.delegate === controller && !window.isReleasedWhenClosed)
+            assert(!window.isVisible)
+
+            var refreshes = 0
+            let refreshToken = NotificationCenter.default.addObserver(
+                forName: NSNotification.Name("PreferencesViewRefreshPermissions"), object: nil, queue: nil
+            ) { _ in refreshes += 1 }
+            defer { NotificationCenter.default.removeObserver(refreshToken) }
+
+            controller.showWindow()
+            assert(presented.count == 1 && presented[0] === window && refreshes == 1)
+            assert(scheduled.count == 1 && controller.permissionPollTimer === scheduled[0], "Missing permissions start polling")
+            let timer = scheduled[0]
+            assert(timer.timeInterval == 2.5 && timer.tolerance == 0.5)
+
+            timer.fire()
+            assert(refreshes == 2 && controller.permissionPollTimer === timer && timer.isValid, "Still missing: keep polling")
+            granted = true
+            controller.pollPermissions(timer)
+            assert(refreshes == 3 && controller.permissionPollTimer == nil && !timer.isValid, "Granted: polling stops")
+
+            controller.showWindow()
+            assert(presented.count == 2 && scheduled.count == 1, "Nothing to poll when everything is granted")
+
+            granted = false
+            controller.startPermissionPolling()
+            let second = scheduled.last!
+            controller.startPermissionPolling()
+            assert(!second.isValid && scheduled.count == 3, "Restarting replaces the previous timer")
+            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+            assert(controller.permissionPollTimer == nil && !scheduled[2].isValid)
+
+            var resigned = 0
+            let resignToken = NotificationCenter.default.addObserver(
+                forName: NSNotification.Name("PreferencesWindowDidResignKey"), object: nil, queue: nil
+            ) { _ in resigned += 1 }
+            defer { NotificationCenter.default.removeObserver(resignToken) }
+            controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+            controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+            assert(resigned == 1)
+
+            controller.window = nil
+            controller.showWindow()
+            assert(presented.count == 2 && refreshes == 4, "Without a window nothing is shown")
+        }
+
+        // MARK: - SwiftUI rendering
+
+        testRunner("Preferences - Tabs render their state-dependent rows") {
+            _ = NSApplication.shared
+            let fixture = SettingsFixture()
+            let settings = fixture.settings!
+            let spy = MonitorSpy()
+            let recorder = spy.makeRecorder(settings: settings)
+            func content(granted: Bool) -> PreferencesTabContent {
+                PreferencesTabContent(settings: settings, recorder: recorder, screenCaptureGranted: granted,
+                                      accessibilityGranted: granted, onChooseFolder: {})
+            }
+            @MainActor func height(_ tab: PreferencesView.Tab, granted: Bool = true) -> CGFloat {
+                let host = NSHostingView(rootView: content(granted: granted).view(for: tab))
+                host.frame = NSRect(x: 0, y: 0, width: 444, height: 600)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+
+            settings.imageFormat = .png
+            let pngHeight = height(.general)
+            settings.imageFormat = .jpg
+            let jpgHeight = height(.general)
+            assert(jpgHeight > pngHeight, "The JPEG quality row only shows for JPEG")
+            _ = height(.general, granted: false)
+
+            let plainShortcuts = height(.shortcuts)
+            recorder.start(.ocr)
+            _ = height(.shortcuts)
+            recorder.stop()
+            settings.setShortcut(slot("Ruler"), keyCode: UInt16(kVK_ANSI_4), modifiers: cmdShift)
+            settings.clearShortcut(slot("OCR"))
+            assert(settings.visibleHotkeyErrorMessage != nil)
+            let conflictShortcuts = height(.shortcuts)
+            assert(conflictShortcuts > plainShortcuts, "The conflict banner adds a row")
+            assert(height(.capture) > 0)
+
+            let view = NSHostingView(rootView: PreferencesView(settings: settings))
+            view.frame = NSRect(x: 0, y: 0, width: 480, height: 435)
+            view.layoutSubtreeIfNeeded()
+            assert(view.fittingSize.width == 480 && view.fittingSize.height == 435)
+            assert(!view.rootView.isRecordingHotkey)
+        }
     }
 }

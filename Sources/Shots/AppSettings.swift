@@ -82,22 +82,20 @@ public enum FullDisplayClickModifier: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    private static let symbols: [FullDisplayClickModifier: String] = [
+        .option: "⌥", .command: "⌘", .control: "⌃", .shift: "⇧"
+    ]
+
+    private static let cgFlags: [FullDisplayClickModifier: CGEventFlags] = [
+        .option: .maskAlternate, .command: .maskCommand, .control: .maskControl, .shift: .maskShift
+    ]
+
     public var symbol: String {
-        switch self {
-        case .option: return "⌥"
-        case .command: return "⌘"
-        case .control: return "⌃"
-        case .shift: return "⇧"
-        }
+        Self.symbols[self] ?? ""
     }
 
     public var cgFlag: CGEventFlags {
-        switch self {
-        case .option: return .maskAlternate
-        case .command: return .maskCommand
-        case .control: return .maskControl
-        case .shift: return .maskShift
-        }
+        Self.cgFlags[self] ?? .maskAlternate
     }
 }
 
@@ -672,32 +670,39 @@ public final class AppSettings: ObservableObject {
 
     public func checkForShortcutConflicts() {
         guard globalHotkeysEnabled else {
-            isHotkeyConflict = false
-            hotkeyErrorMessage = nil
+            showConflict(nil)
             return
         }
+        showConflict(Self.conflictMessage(in: assignedShortcuts()))
+    }
 
-        let shortcuts = [
-            ("Area", hotkeyKeyCode, hotkeyModifiers),
-            ("Fullscreen", fullscreenShortcutKeyCode, fullscreenShortcutModifiers),
-            ("Repeat", repeatShortcutKeyCode, repeatShortcutModifiers),
-            ("OCR", ocrShortcutKeyCode, ocrShortcutModifiers),
-            ("Scrolling", scrollingShortcutKeyCode, scrollingShortcutModifiers),
-            ("Ruler", rulerShortcutKeyCode, rulerShortcutModifiers),
-            ("Color Picker", colorPickerShortcutKeyCode, colorPickerShortcutModifiers)
-        ].filter { KeyCodes.isShortcutAssigned(keyCode: $0.1, carbonMods: $0.2) }
+    /// Publishes a conflict message, or clears the conflict state when it is nil
+    private func showConflict(_ message: String?) {
+        isHotkeyConflict = message != nil
+        hotkeyErrorMessage = message
+    }
 
-        for i in 0..<shortcuts.count {
-            for j in (i + 1)..<shortcuts.count {
-                if shortcuts[i].1 == shortcuts[j].1 && shortcuts[i].2 == shortcuts[j].2 {
-                    isHotkeyConflict = true
-                    hotkeyErrorMessage = "Shortcut conflict between \(shortcuts[i].0) and \(shortcuts[j].0)."
-                    return
-                }
+    typealias NamedShortcut = (name: String, keyCode: UInt16, modifiers: UInt32)
+
+    /// Every assigned shortcut with its slot name, in Preferences order
+    func assignedShortcuts() -> [NamedShortcut] {
+        AppSettings.hotkeySlots
+            .map { (name: $0.name, keyCode: self[keyPath: $0.keyCode], modifiers: self[keyPath: $0.modifiers]) }
+            .filter { KeyCodes.isShortcutAssigned(keyCode: $0.keyCode, carbonMods: $0.modifiers) }
+    }
+
+    static func isSameCombo(_ a: NamedShortcut, _ b: NamedShortcut) -> Bool {
+        a.keyCode == b.keyCode && a.modifiers == b.modifiers
+    }
+
+    /// Message naming the first pair of shortcuts that share a combo, or nil when all are distinct
+    static func conflictMessage(in shortcuts: [NamedShortcut]) -> String? {
+        for (index, shortcut) in shortcuts.enumerated() {
+            if let other = shortcuts[(index + 1)...].first(where: { isSameCombo($0, shortcut) }) {
+                return "Shortcut conflict between \(shortcut.name) and \(other.name)."
             }
         }
-        isHotkeyConflict = false
-        hotkeyErrorMessage = nil
+        return nil
     }
 
     public func clearAllHotkeys() {

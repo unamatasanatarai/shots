@@ -4,40 +4,43 @@ import Cocoa
 public enum KeyCodes {
     // MARK: - Modifier Conversions
 
+    /// One shortcut modifier: its Carbon bit, Cocoa flag and menu symbol
+    struct Modifier {
+        let carbon: UInt32
+        let cocoa: NSEvent.ModifierFlags
+        let symbol: String
+    }
+
+    /// The shortcut modifiers in display order (⌃⌥⇧⌘)
+    static let modifierTable: [Modifier] = [
+        Modifier(carbon: UInt32(controlKey), cocoa: .control, symbol: "⌃"),
+        Modifier(carbon: UInt32(optionKey), cocoa: .option, symbol: "⌥"),
+        Modifier(carbon: UInt32(shiftKey), cocoa: .shift, symbol: "⇧"),
+        Modifier(carbon: UInt32(cmdKey), cocoa: .command, symbol: "⌘")
+    ]
+
+    static func modifiers(inCarbon carbonMods: UInt32) -> [Modifier] {
+        modifierTable.filter { (carbonMods & $0.carbon) != 0 }
+    }
+
+    static func modifiers(inCocoa cocoaFlags: NSEvent.ModifierFlags) -> [Modifier] {
+        modifierTable.filter { cocoaFlags.contains($0.cocoa) }
+    }
+
     public static func carbonModifiers(from cocoaFlags: NSEvent.ModifierFlags) -> UInt32 {
-        var mods: UInt32 = 0
-        if cocoaFlags.contains(.command) { mods |= UInt32(cmdKey) }
-        if cocoaFlags.contains(.shift) { mods |= UInt32(shiftKey) }
-        if cocoaFlags.contains(.option) { mods |= UInt32(optionKey) }
-        if cocoaFlags.contains(.control) { mods |= UInt32(controlKey) }
-        return mods
+        modifiers(inCocoa: cocoaFlags).reduce(0) { $0 | $1.carbon }
     }
 
     public static func cocoaModifiers(from carbonMods: UInt32) -> NSEvent.ModifierFlags {
-        var flags: NSEvent.ModifierFlags = []
-        if (carbonMods & UInt32(cmdKey)) != 0 { flags.insert(.command) }
-        if (carbonMods & UInt32(shiftKey)) != 0 { flags.insert(.shift) }
-        if (carbonMods & UInt32(optionKey)) != 0 { flags.insert(.option) }
-        if (carbonMods & UInt32(controlKey)) != 0 { flags.insert(.control) }
-        return flags
+        NSEvent.ModifierFlags(modifiers(inCarbon: carbonMods).map(\.cocoa))
     }
 
     public static func modifierSymbols(carbonMods: UInt32) -> String {
-        var result = ""
-        if (carbonMods & UInt32(controlKey)) != 0 { result += "⌃" }
-        if (carbonMods & UInt32(optionKey)) != 0 { result += "⌥" }
-        if (carbonMods & UInt32(shiftKey)) != 0 { result += "⇧" }
-        if (carbonMods & UInt32(cmdKey)) != 0 { result += "⌘" }
-        return result
+        modifiers(inCarbon: carbonMods).map(\.symbol).joined()
     }
 
     public static func modifierSymbols(cocoaFlags: NSEvent.ModifierFlags) -> String {
-        var result = ""
-        if cocoaFlags.contains(.control) { result += "⌃" }
-        if cocoaFlags.contains(.option) { result += "⌥" }
-        if cocoaFlags.contains(.shift) { result += "⇧" }
-        if cocoaFlags.contains(.command) { result += "⌘" }
-        return result
+        modifiers(inCocoa: cocoaFlags).map(\.symbol).joined()
     }
 
     public static let noKey: UInt16 = 0xFFFF
@@ -74,206 +77,206 @@ public enum KeyCodes {
 
     // MARK: - Key Names
 
-    public static func keyName(for keyCode: UInt16) -> String {
-        switch Int(keyCode) {
+    /// Display name of each known virtual key code
+    static let keyNames: [Int: String] = [
         // ANSI Letters
-        case kVK_ANSI_A: return "A"
-        case kVK_ANSI_B: return "B"
-        case kVK_ANSI_C: return "C"
-        case kVK_ANSI_D: return "D"
-        case kVK_ANSI_E: return "E"
-        case kVK_ANSI_F: return "F"
-        case kVK_ANSI_G: return "G"
-        case kVK_ANSI_H: return "H"
-        case kVK_ANSI_I: return "I"
-        case kVK_ANSI_J: return "J"
-        case kVK_ANSI_K: return "K"
-        case kVK_ANSI_L: return "L"
-        case kVK_ANSI_M: return "M"
-        case kVK_ANSI_N: return "N"
-        case kVK_ANSI_O: return "O"
-        case kVK_ANSI_P: return "P"
-        case kVK_ANSI_Q: return "Q"
-        case kVK_ANSI_R: return "R"
-        case kVK_ANSI_S: return "S"
-        case kVK_ANSI_T: return "T"
-        case kVK_ANSI_U: return "U"
-        case kVK_ANSI_V: return "V"
-        case kVK_ANSI_W: return "W"
-        case kVK_ANSI_X: return "X"
-        case kVK_ANSI_Y: return "Y"
-        case kVK_ANSI_Z: return "Z"
+        kVK_ANSI_A: "A",
+        kVK_ANSI_B: "B",
+        kVK_ANSI_C: "C",
+        kVK_ANSI_D: "D",
+        kVK_ANSI_E: "E",
+        kVK_ANSI_F: "F",
+        kVK_ANSI_G: "G",
+        kVK_ANSI_H: "H",
+        kVK_ANSI_I: "I",
+        kVK_ANSI_J: "J",
+        kVK_ANSI_K: "K",
+        kVK_ANSI_L: "L",
+        kVK_ANSI_M: "M",
+        kVK_ANSI_N: "N",
+        kVK_ANSI_O: "O",
+        kVK_ANSI_P: "P",
+        kVK_ANSI_Q: "Q",
+        kVK_ANSI_R: "R",
+        kVK_ANSI_S: "S",
+        kVK_ANSI_T: "T",
+        kVK_ANSI_U: "U",
+        kVK_ANSI_V: "V",
+        kVK_ANSI_W: "W",
+        kVK_ANSI_X: "X",
+        kVK_ANSI_Y: "Y",
+        kVK_ANSI_Z: "Z",
 
         // ANSI Numbers
-        case kVK_ANSI_0: return "0"
-        case kVK_ANSI_1: return "1"
-        case kVK_ANSI_2: return "2"
-        case kVK_ANSI_3: return "3"
-        case kVK_ANSI_4: return "4"
-        case kVK_ANSI_5: return "5"
-        case kVK_ANSI_6: return "6"
-        case kVK_ANSI_7: return "7"
-        case kVK_ANSI_8: return "8"
-        case kVK_ANSI_9: return "9"
+        kVK_ANSI_0: "0",
+        kVK_ANSI_1: "1",
+        kVK_ANSI_2: "2",
+        kVK_ANSI_3: "3",
+        kVK_ANSI_4: "4",
+        kVK_ANSI_5: "5",
+        kVK_ANSI_6: "6",
+        kVK_ANSI_7: "7",
+        kVK_ANSI_8: "8",
+        kVK_ANSI_9: "9",
 
         // Symbols
-        case kVK_ANSI_Equal: return "="
-        case kVK_ANSI_Minus: return "-"
-        case kVK_ANSI_RightBracket: return "]"
-        case kVK_ANSI_LeftBracket: return "["
-        case kVK_ANSI_Quote: return "'"
-        case kVK_ANSI_Semicolon: return ";"
-        case kVK_ANSI_Backslash: return "\\"
-        case kVK_ANSI_Comma: return ","
-        case kVK_ANSI_Slash: return "/"
-        case kVK_ANSI_Period: return "."
-        case kVK_ANSI_Grave: return "`"
+        kVK_ANSI_Equal: "=",
+        kVK_ANSI_Minus: "-",
+        kVK_ANSI_RightBracket: "]",
+        kVK_ANSI_LeftBracket: "[",
+        kVK_ANSI_Quote: "'",
+        kVK_ANSI_Semicolon: ";",
+        kVK_ANSI_Backslash: "\\",
+        kVK_ANSI_Comma: ",",
+        kVK_ANSI_Slash: "/",
+        kVK_ANSI_Period: ".",
+        kVK_ANSI_Grave: "`",
 
         // Keypad
-        case kVK_ANSI_KeypadDecimal: return "Num ."
-        case kVK_ANSI_KeypadMultiply: return "Num *"
-        case kVK_ANSI_KeypadPlus: return "Num +"
-        case kVK_ANSI_KeypadClear: return "Num Clear"
-        case kVK_ANSI_KeypadDivide: return "Num /"
-        case kVK_ANSI_KeypadEnter: return "Num Enter"
-        case kVK_ANSI_KeypadMinus: return "Num -"
-        case kVK_ANSI_KeypadEquals: return "Num ="
-        case kVK_ANSI_Keypad0: return "Num 0"
-        case kVK_ANSI_Keypad1: return "Num 1"
-        case kVK_ANSI_Keypad2: return "Num 2"
-        case kVK_ANSI_Keypad3: return "Num 3"
-        case kVK_ANSI_Keypad4: return "Num 4"
-        case kVK_ANSI_Keypad5: return "Num 5"
-        case kVK_ANSI_Keypad6: return "Num 6"
-        case kVK_ANSI_Keypad7: return "Num 7"
-        case kVK_ANSI_Keypad8: return "Num 8"
-        case kVK_ANSI_Keypad9: return "Num 9"
+        kVK_ANSI_KeypadDecimal: "Num .",
+        kVK_ANSI_KeypadMultiply: "Num *",
+        kVK_ANSI_KeypadPlus: "Num +",
+        kVK_ANSI_KeypadClear: "Num Clear",
+        kVK_ANSI_KeypadDivide: "Num /",
+        kVK_ANSI_KeypadEnter: "Num Enter",
+        kVK_ANSI_KeypadMinus: "Num -",
+        kVK_ANSI_KeypadEquals: "Num =",
+        kVK_ANSI_Keypad0: "Num 0",
+        kVK_ANSI_Keypad1: "Num 1",
+        kVK_ANSI_Keypad2: "Num 2",
+        kVK_ANSI_Keypad3: "Num 3",
+        kVK_ANSI_Keypad4: "Num 4",
+        kVK_ANSI_Keypad5: "Num 5",
+        kVK_ANSI_Keypad6: "Num 6",
+        kVK_ANSI_Keypad7: "Num 7",
+        kVK_ANSI_Keypad8: "Num 8",
+        kVK_ANSI_Keypad9: "Num 9",
 
         // Control / Navigation
-        case kVK_Return: return "↩"
-        case kVK_Tab: return "⇥"
-        case kVK_Space: return "Space"
-        case kVK_Delete: return "⌫"
-        case kVK_Escape: return "⎋"
-        case kVK_ForwardDelete: return "⌦"
-        case kVK_Home: return "Home"
-        case kVK_End: return "End"
-        case kVK_PageUp: return "⇞"
-        case kVK_PageDown: return "⇟"
-        case kVK_LeftArrow: return "←"
-        case kVK_RightArrow: return "→"
-        case kVK_DownArrow: return "↓"
-        case kVK_UpArrow: return "↑"
+        kVK_Return: "↩",
+        kVK_Tab: "⇥",
+        kVK_Space: "Space",
+        kVK_Delete: "⌫",
+        kVK_Escape: "⎋",
+        kVK_ForwardDelete: "⌦",
+        kVK_Home: "Home",
+        kVK_End: "End",
+        kVK_PageUp: "⇞",
+        kVK_PageDown: "⇟",
+        kVK_LeftArrow: "←",
+        kVK_RightArrow: "→",
+        kVK_DownArrow: "↓",
+        kVK_UpArrow: "↑",
 
         // Function keys
-        case kVK_F1: return "F1"
-        case kVK_F2: return "F2"
-        case kVK_F3: return "F3"
-        case kVK_F4: return "F4"
-        case kVK_F5: return "F5"
-        case kVK_F6: return "F6"
-        case kVK_F7: return "F7"
-        case kVK_F8: return "F8"
-        case kVK_F9: return "F9"
-        case kVK_F10: return "F10"
-        case kVK_F11: return "F11"
-        case kVK_F12: return "F12"
-        case kVK_F13: return "F13"
-        case kVK_F14: return "F14"
-        case kVK_F15: return "F15"
-        case kVK_F16: return "F16"
-        case kVK_F17: return "F17"
-        case kVK_F18: return "F18"
-        case kVK_F19: return "F19"
-        case kVK_F20: return "F20"
+        kVK_F1: "F1",
+        kVK_F2: "F2",
+        kVK_F3: "F3",
+        kVK_F4: "F4",
+        kVK_F5: "F5",
+        kVK_F6: "F6",
+        kVK_F7: "F7",
+        kVK_F8: "F8",
+        kVK_F9: "F9",
+        kVK_F10: "F10",
+        kVK_F11: "F11",
+        kVK_F12: "F12",
+        kVK_F13: "F13",
+        kVK_F14: "F14",
+        kVK_F15: "F15",
+        kVK_F16: "F16",
+        kVK_F17: "F17",
+        kVK_F18: "F18",
+        kVK_F19: "F19",
+        kVK_F20: "F20"
+    ]
 
-        default:
-            return "Key(\(keyCode))"
-        }
+    public static func keyName(for keyCode: UInt16) -> String {
+        keyNames[Int(keyCode)] ?? "Key(\(keyCode))"
     }
 
     // MARK: - Menu Key Equivalents
 
-    public static func keyEquivalent(for keyCode: UInt16) -> String {
-        switch Int(keyCode) {
+    /// NSMenuItem keyEquivalent of each supported virtual key code (letters are lowercase)
+    static let keyEquivalents: [Int: String] = [
         // ANSI Letters (lowercase for NSMenuItem keyEquivalent)
-        case kVK_ANSI_A: return "a"
-        case kVK_ANSI_B: return "b"
-        case kVK_ANSI_C: return "c"
-        case kVK_ANSI_D: return "d"
-        case kVK_ANSI_E: return "e"
-        case kVK_ANSI_F: return "f"
-        case kVK_ANSI_G: return "g"
-        case kVK_ANSI_H: return "h"
-        case kVK_ANSI_I: return "i"
-        case kVK_ANSI_J: return "j"
-        case kVK_ANSI_K: return "k"
-        case kVK_ANSI_L: return "l"
-        case kVK_ANSI_M: return "m"
-        case kVK_ANSI_N: return "n"
-        case kVK_ANSI_O: return "o"
-        case kVK_ANSI_P: return "p"
-        case kVK_ANSI_Q: return "q"
-        case kVK_ANSI_R: return "r"
-        case kVK_ANSI_S: return "s"
-        case kVK_ANSI_T: return "t"
-        case kVK_ANSI_U: return "u"
-        case kVK_ANSI_V: return "v"
-        case kVK_ANSI_W: return "w"
-        case kVK_ANSI_X: return "x"
-        case kVK_ANSI_Y: return "y"
-        case kVK_ANSI_Z: return "z"
+        kVK_ANSI_A: "a",
+        kVK_ANSI_B: "b",
+        kVK_ANSI_C: "c",
+        kVK_ANSI_D: "d",
+        kVK_ANSI_E: "e",
+        kVK_ANSI_F: "f",
+        kVK_ANSI_G: "g",
+        kVK_ANSI_H: "h",
+        kVK_ANSI_I: "i",
+        kVK_ANSI_J: "j",
+        kVK_ANSI_K: "k",
+        kVK_ANSI_L: "l",
+        kVK_ANSI_M: "m",
+        kVK_ANSI_N: "n",
+        kVK_ANSI_O: "o",
+        kVK_ANSI_P: "p",
+        kVK_ANSI_Q: "q",
+        kVK_ANSI_R: "r",
+        kVK_ANSI_S: "s",
+        kVK_ANSI_T: "t",
+        kVK_ANSI_U: "u",
+        kVK_ANSI_V: "v",
+        kVK_ANSI_W: "w",
+        kVK_ANSI_X: "x",
+        kVK_ANSI_Y: "y",
+        kVK_ANSI_Z: "z",
 
         // ANSI Numbers
-        case kVK_ANSI_0: return "0"
-        case kVK_ANSI_1: return "1"
-        case kVK_ANSI_2: return "2"
-        case kVK_ANSI_3: return "3"
-        case kVK_ANSI_4: return "4"
-        case kVK_ANSI_5: return "5"
-        case kVK_ANSI_6: return "6"
-        case kVK_ANSI_7: return "7"
-        case kVK_ANSI_8: return "8"
-        case kVK_ANSI_9: return "9"
+        kVK_ANSI_0: "0",
+        kVK_ANSI_1: "1",
+        kVK_ANSI_2: "2",
+        kVK_ANSI_3: "3",
+        kVK_ANSI_4: "4",
+        kVK_ANSI_5: "5",
+        kVK_ANSI_6: "6",
+        kVK_ANSI_7: "7",
+        kVK_ANSI_8: "8",
+        kVK_ANSI_9: "9",
 
         // Symbols
-        case kVK_ANSI_Equal: return "="
-        case kVK_ANSI_Minus: return "-"
-        case kVK_ANSI_RightBracket: return "]"
-        case kVK_ANSI_LeftBracket: return "["
-        case kVK_ANSI_Quote: return "'"
-        case kVK_ANSI_Semicolon: return ";"
-        case kVK_ANSI_Backslash: return "\\"
-        case kVK_ANSI_Comma: return ","
-        case kVK_ANSI_Slash: return "/"
-        case kVK_ANSI_Period: return "."
-        case kVK_ANSI_Grave: return "`"
+        kVK_ANSI_Equal: "=",
+        kVK_ANSI_Minus: "-",
+        kVK_ANSI_RightBracket: "]",
+        kVK_ANSI_LeftBracket: "[",
+        kVK_ANSI_Quote: "'",
+        kVK_ANSI_Semicolon: ";",
+        kVK_ANSI_Backslash: "\\",
+        kVK_ANSI_Comma: ",",
+        kVK_ANSI_Slash: "/",
+        kVK_ANSI_Period: ".",
+        kVK_ANSI_Grave: "`",
 
         // Control / Navigation
-        case kVK_Return: return "\r"
-        case kVK_Tab: return "\t"
-        case kVK_Space: return " "
-        case kVK_Delete: return deleteEquivalent
-        case kVK_ForwardDelete: return forwardDeleteEquivalent
-        case kVK_Escape: return escapeEquivalent
+        kVK_Return: "\r",
+        kVK_Tab: "\t",
+        kVK_Space: " ",
+        kVK_Delete: deleteEquivalent,
+        kVK_ForwardDelete: forwardDeleteEquivalent,
+        kVK_Escape: escapeEquivalent,
 
         // Function keys F1...F12
-        case kVK_F1: return f1Equivalent
-        case kVK_F2: return f2Equivalent
-        case kVK_F3: return f3Equivalent
-        case kVK_F4: return f4Equivalent
-        case kVK_F5: return f5Equivalent
-        case kVK_F6: return f6Equivalent
-        case kVK_F7: return f7Equivalent
-        case kVK_F8: return f8Equivalent
-        case kVK_F9: return f9Equivalent
-        case kVK_F10: return f10Equivalent
-        case kVK_F11: return f11Equivalent
-        case kVK_F12: return f12Equivalent
+        kVK_F1: f1Equivalent,
+        kVK_F2: f2Equivalent,
+        kVK_F3: f3Equivalent,
+        kVK_F4: f4Equivalent,
+        kVK_F5: f5Equivalent,
+        kVK_F6: f6Equivalent,
+        kVK_F7: f7Equivalent,
+        kVK_F8: f8Equivalent,
+        kVK_F9: f9Equivalent,
+        kVK_F10: f10Equivalent,
+        kVK_F11: f11Equivalent,
+        kVK_F12: f12Equivalent
+    ]
 
-        default:
-            return ""
-        }
+    public static func keyEquivalent(for keyCode: UInt16) -> String {
+        keyEquivalents[Int(keyCode)] ?? ""
     }
 
     private static let deleteEquivalent = String(utf16CodeUnits: [UInt16(NSBackspaceCharacter)], count: 1)

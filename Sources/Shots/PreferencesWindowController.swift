@@ -27,10 +27,25 @@ public final class PreferencesWindowController: NSWindowController, NSWindowDele
     public static let shared = PreferencesWindowController()
 
     /// Re-checks missing permissions while the window is open; stopped on close so a hidden window never wakes the app
-    private var permissionPollTimer: Timer?
+    private(set) var permissionPollTimer: Timer?
 
-    private init() {
-        let hostingController = NSHostingController(rootView: PreferencesView())
+    private let hasRequiredPermissions: () -> Bool
+    private let scheduleTimer: (Timer) -> Void
+    private let present: (NSWindow) -> Void
+
+    private convenience init() {
+        self.init(contentViewController: NSHostingController(rootView: PreferencesView()))
+    }
+
+    init(
+        contentViewController: NSViewController,
+        hasRequiredPermissions: @escaping () -> Bool = { PermissionsManager.shared.hasRequiredPermissions },
+        scheduleTimer: @escaping (Timer) -> Void = { RunLoop.main.add($0, forMode: .default) },
+        present: @escaping (NSWindow) -> Void = PreferencesWindowController.bringToFront
+    ) {
+        self.hasRequiredPermissions = hasRequiredPermissions
+        self.scheduleTimer = scheduleTimer
+        self.present = present
         let window = PreferencesWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 435),
             styleMask: [.titled, .closable],
@@ -39,7 +54,7 @@ public final class PreferencesWindowController: NSWindowController, NSWindowDele
         )
         window.center()
         window.title = "Shots Preferences"
-        window.contentViewController = hostingController
+        window.contentViewController = contentViewController
         window.isReleasedWhenClosed = false
         window.level = .normal
         window.collectionBehavior = [.moveToActiveSpace]
@@ -53,6 +68,13 @@ public final class PreferencesWindowController: NSWindowController, NSWindowDele
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// Centers the window, orders it front and activates the app
+    static func bringToFront(_ window: NSWindow) {
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     public func showWindow() {
         guard let window = self.window else { return }
 
@@ -64,31 +86,36 @@ public final class PreferencesWindowController: NSWindowController, NSWindowDele
         // Signal PreferencesView to re-evaluate permissions without discarding view state
         NotificationCenter.default.post(name: NSNotification.Name("PreferencesViewRefreshPermissions"), object: nil)
 
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        present(window)
         startPermissionPolling()
     }
 
-    private func startPermissionPolling() {
-        permissionPollTimer?.invalidate()
-        permissionPollTimer = nil
-        guard !PermissionsManager.shared.hasRequiredPermissions else { return }
+    func startPermissionPolling() {
+        stopPermissionPolling()
+        guard !hasRequiredPermissions() else { return }
         let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] timer in
-            NotificationCenter.default.post(name: NSNotification.Name("PreferencesViewRefreshPermissions"), object: nil)
-            if PermissionsManager.shared.hasRequiredPermissions {
-                timer.invalidate()
-                self?.permissionPollTimer = nil
-            }
+            self?.pollPermissions(timer)
         }
         timer.tolerance = 0.5
-        RunLoop.main.add(timer, forMode: .default)
+        scheduleTimer(timer)
         permissionPollTimer = timer
     }
 
-    public func windowWillClose(_ notification: Notification) {
+    /// One poll tick: asks the view to refresh, and stops polling once everything is granted
+    func pollPermissions(_ timer: Timer) {
+        NotificationCenter.default.post(name: NSNotification.Name("PreferencesViewRefreshPermissions"), object: nil)
+        guard hasRequiredPermissions() else { return }
+        timer.invalidate()
+        permissionPollTimer = nil
+    }
+
+    private func stopPermissionPolling() {
         permissionPollTimer?.invalidate()
         permissionPollTimer = nil
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        stopPermissionPolling()
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
