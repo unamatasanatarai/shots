@@ -21,6 +21,11 @@ public struct PixelSample: Equatable {
     public static func sample(_ image: CGImage, x: Int, y: Int, columns: Int, rows: Int) -> PixelSample? {
         guard let ctx = makePatchContext(columns: columns, rows: rows) else { return nil }
         drawNeighborhood(of: image, x: x, y: y, into: ctx, columns: columns, rows: rows)
+        return makeSample(from: ctx, of: image, x: x, y: y, columns: columns, rows: rows)
+    }
+
+    /// The drawn patch plus the center hex, which only exists when (`x`, `y`) lies inside `image`
+    static func makeSample(from ctx: CGContext, of image: CGImage, x: Int, y: Int, columns: Int, rows: Int) -> PixelSample? {
         guard let patch = ctx.makeImage() else { return nil }
         let hex = contains(image, x: x, y: y) ? centerHex(of: ctx, columns: columns, rows: rows) : nil
         return PixelSample(patch: patch, hex: hex)
@@ -123,20 +128,7 @@ final class PixelLoupeView: NSView {
             ctx.draw(patch, in: rect)
         }
 
-        // Faint pixel grid
-        ctx.setStrokeColor(NSColor(white: 0.0, alpha: 0.12).cgColor)
-        ctx.setLineWidth(0.5)
-        for c in 1..<columns {
-            let x = CGFloat(c) * cellSize
-            ctx.move(to: CGPoint(x: x, y: 0))
-            ctx.addLine(to: CGPoint(x: x, y: rect.height))
-        }
-        for r in 1..<rows {
-            let y = CGFloat(r) * cellSize
-            ctx.move(to: CGPoint(x: 0, y: y))
-            ctx.addLine(to: CGPoint(x: rect.width, y: y))
-        }
-        ctx.strokePath()
+        strokePixelGrid(in: ctx, size: rect.size)
 
         // The picked pixel: black outside, white inside, visible on any color
         let center = CGRect(x: CGFloat(columns / 2) * cellSize, y: CGFloat(rows / 2) * cellSize, width: cellSize, height: cellSize)
@@ -151,6 +143,23 @@ final class PixelLoupeView: NSView {
         ctx.setStrokeColor(resolvedCGColor(ImpactTheme.swatchBorder))
         ctx.setLineWidth(1.0)
         ctx.addPath(CGPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 4.5, cornerHeight: 4.5, transform: nil))
+        ctx.strokePath()
+    }
+
+    /// Faint pixel grid between the cells
+    func strokePixelGrid(in ctx: CGContext, size: CGSize) {
+        ctx.setStrokeColor(NSColor(white: 0.0, alpha: 0.12).cgColor)
+        ctx.setLineWidth(0.5)
+        for c in 1..<columns {
+            let x = CGFloat(c) * cellSize
+            ctx.move(to: CGPoint(x: x, y: 0))
+            ctx.addLine(to: CGPoint(x: x, y: size.height))
+        }
+        for r in 1..<rows {
+            let y = CGFloat(r) * cellSize
+            ctx.move(to: CGPoint(x: 0, y: y))
+            ctx.addLine(to: CGPoint(x: size.width, y: y))
+        }
         ctx.strokePath()
     }
 }
@@ -245,9 +254,19 @@ public final class ColorPickerReadoutView: NSView {
     private func updateVisuals() {
         hexLabel.stringValue = hex ?? "—"
         hintLabel.alphaValue = hex == nil ? 0.45 : 1.0
-        swatchView.layer?.backgroundColor = hex.map { NSColor(hex: $0).cgColor } ?? NSColor.clear.cgColor
+        swatchView.layer?.backgroundColor = Self.swatchFill(for: hex)
         swatchView.layer?.borderColor = resolvedCGColor(ImpactTheme.swatchBorder)
-        layer?.backgroundColor = showsHoverHighlight ? resolvedCGColor(ImpactTheme.hoverFill) : NSColor.clear.cgColor
+        layer?.backgroundColor = backgroundFill
+    }
+
+    /// The picked color, or clear before anything was picked
+    static func swatchFill(for hex: String?) -> CGColor {
+        hex.map { NSColor(hex: $0).cgColor } ?? NSColor.clear.cgColor
+    }
+
+    /// The hover highlight, or clear
+    var backgroundFill: CGColor {
+        showsHoverHighlight ? resolvedCGColor(ImpactTheme.hoverFill) : NSColor.clear.cgColor
     }
 
     /// Hovering highlights the readout only when there is a color to copy
