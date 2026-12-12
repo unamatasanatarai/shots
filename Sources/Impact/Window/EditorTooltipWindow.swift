@@ -69,13 +69,17 @@ public final class EditorTooltipWindow: NSWindow {
         pendingTimer?.invalidate()
         pendingTimer = nil
 
-        let wasVisible = isVisible && currentTargetView != nil
-        let delay: TimeInterval = wasVisible ? 0.05 : 0.45
+        let delay = Self.showDelay(isShowing: isVisible && currentTargetView != nil)
 
         currentTargetView = view
         pendingTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self, weak view] _ in
             self?.showIfStillTargeted(text: text, view: view)
         }
+    }
+
+    /// 50ms to move an already shown tooltip to the next button, else the 450ms hover delay
+    static func showDelay(isShowing: Bool) -> TimeInterval {
+        isShowing ? 0.05 : 0.45
     }
 
     /// The scheduled delay ended: shows the tooltip unless the pointer moved on (or the view went away)

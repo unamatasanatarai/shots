@@ -45,17 +45,18 @@ public final class EditorPanel: NSPanel {
     public func saveRequested() {
         guard hasImage else { return }
         canvasView.endCalloutEditingIfNeeded()
-        if let savedURL = saveToNextNumberedFile() {
-            NSLog("Impact: Saved composition to %@", savedURL.path)
-            if lastSaveUsedFallbackFolder, let container = contentView {
-                EditorToastView.show(in: container, below: toolbarView, text: "Saved to Pictures: \(savedURL.lastPathComponent)")
-            } else {
-                showImageSavedToast()
-            }
-        } else {
+        guard let savedURL = saveToNextNumberedFile() else {
             NSSound.beep()
             showSaveFailedToast()
+            return
         }
+        NSLog("Impact: Saved composition to %@", savedURL.path)
+        showToast(Self.savedToastText(savedURL: savedURL, usedFallbackFolder: lastSaveUsedFallbackFolder))
+    }
+
+    /// "Image Saved", or where the file went when it could not be saved next to its source
+    static func savedToastText(savedURL: URL, usedFallbackFolder: Bool) -> String {
+        usedFallbackFolder ? "Saved to Pictures: \(savedURL.lastPathComponent)" : "Image Saved"
     }
 
     public init(document: EditorDocument? = nil, title: String = "Impact", sourceFileURL: URL? = nil) {
@@ -67,29 +68,8 @@ public final class EditorPanel: NSPanel {
         self.toolbarView = EditorToolbarView(canvasView: canvasView)
 
         // Calculate window size based on image dimensions or default empty size
-        let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let maxW = visibleFrame.width * 0.85
-        let maxH = visibleFrame.height * 0.85
-
-        let windowW: CGFloat
-        let windowH: CGFloat
-        if let doc = document {
-            let defaultWidth: CGFloat = 600.0
-            let defaultHeight: CGFloat = 400.0
-            let imgW = doc.activeCanvasBounds.width
-            let imgH = doc.activeCanvasBounds.height
-            windowW = min(maxW, max(defaultWidth, imgW + 40.0))
-            windowH = min(maxH, max(defaultHeight, imgH + 80.0))
-        } else {
-            windowW = 680.0
-            windowH = 460.0
-        }
-
-        let initialX = visibleFrame.midX - windowW / 2.0
-        let initialY = visibleFrame.midY - windowH / 2.0
-
-        let contentRect = NSRect(x: initialX, y: initialY, width: windowW, height: windowH)
+        let visibleFrame = Self.firstVisibleFrame(of: [NSScreen.main, NSScreen.screens.first])
+        let contentRect = Self.initialContentRect(canvas: document?.activeCanvasBounds.size, visibleFrame: visibleFrame)
 
         super.init(
             contentRect: contentRect,
@@ -154,12 +134,22 @@ public final class EditorPanel: NSPanel {
     override public var canBecomeKey: Bool { true }
     override public var canBecomeMain: Bool { true }
 
+    /// The first window frame: fitted to the canvas (680×460 without an image), centered in `visibleFrame`
+    static func initialContentRect(canvas: CGSize?, visibleFrame: NSRect) -> NSRect {
+        let size = canvas.map { fittedWindowSize(canvas: $0, visibleFrame: visibleFrame) } ?? CGSize(width: 680.0, height: 460.0)
+        return NSRect(x: visibleFrame.midX - size.width / 2.0, y: visibleFrame.midY - size.height / 2.0,
+                      width: size.width, height: size.height)
+    }
+
     override public func becomeKey() {
         super.becomeKey()
+        refreshCursor()
+    }
+
+    /// The arrow cursor, and cursor rects rebuilt for the content and the canvas
+    private func refreshCursor() {
         NSCursor.arrow.set()
-        if let cv = contentView {
-            invalidateCursorRects(for: cv)
-        }
+        _ = contentView.map { invalidateCursorRects(for: $0) }
         invalidateCursorRects(for: canvasView)
     }
 
@@ -168,10 +158,20 @@ public final class EditorPanel: NSPanel {
     }
 
     override public func keyDown(with event: NSEvent) {
-        if handleEditingKey(event) || handleCommandShortcut(event) || nudgeIfArrowKey(event) || forwardKeyToCanvasIfNeeded(event) {
-            return
+        if !handlePanelKey(event) {
+            super.keyDown(with: event)
         }
-        super.keyDown(with: event)
+    }
+
+    /// The panel's own key handlers, tried in order until one takes the key
+    private static let panelKeyHandlers: [(EditorPanel) -> (NSEvent) -> Bool] = [
+        EditorPanel.handleEditingKey, EditorPanel.handleCommandShortcut,
+        EditorPanel.nudgeIfArrowKey, EditorPanel.forwardKeyToCanvasIfNeeded
+    ]
+
+    /// False when none of the panel's key handlers took the key
+    private func handlePanelKey(_ event: NSEvent) -> Bool {
+        Self.panelKeyHandlers.contains { $0(self)(event) }
     }
 
     /// Opens the image file dialog (Cmd+O). Tests replace it: the real dialog runs modally.
@@ -234,7 +234,7 @@ public final class EditorPanel: NSPanel {
     /// Keys that reach the window without passing the canvas (it isn't first responder, e.g. after
     /// clicking the toolbar) go to the canvas: tools, undo, delete. Ones the canvas passed up stop here.
     private func forwardKeyToCanvasIfNeeded(_ event: NSEvent) -> Bool {
-        guard firstResponder !== canvasView, !(firstResponder is NSText), !isForwardingKeyToCanvas else { return false }
+        guard Self.shouldForwardKey(firstResponder: firstResponder, canvas: canvasView, isForwarding: isForwardingKeyToCanvas) else { return false }
         isForwardingKeyToCanvas = true
         canvasView.keyDown(with: event)
         isForwardingKeyToCanvas = false
@@ -242,6 +242,11 @@ public final class EditorPanel: NSPanel {
     }
 
     private var isForwardingKeyToCanvas = false
+
+    /// A key reaching the window goes to the canvas unless the canvas (or a text field) already had it
+    static func shouldForwardKey(firstResponder: NSResponder?, canvas: NSView, isForwarding: Bool) -> Bool {
+        !isForwarding && firstResponder !== canvas && !(firstResponder is NSText)
+    }
 
     public static var copyToClipboardOverride: Bool? = nil
 
@@ -251,20 +256,20 @@ public final class EditorPanel: NSPanel {
 
     public static var isCopyToClipboardEnabled: Bool {
         get {
-            if let overrideVal = copyToClipboardOverride {
-                return overrideVal
-            }
-            if let val = shotsDefaults?.object(forKey: "copyToClipboard") as? Bool {
-                return val
-            }
-            if let val = UserDefaults.standard.object(forKey: "copyToClipboard") as? Bool {
-                return val
-            }
-            return true
+            resolveCopyToClipboard(override: copyToClipboardOverride, shotsDefaults: shotsDefaults, appDefaults: .standard)
         }
         set {
             copyToClipboardOverride = newValue
         }
+    }
+
+    /// The override, else Shots' setting, else this app's own, else on
+    static func resolveCopyToClipboard(override: Bool?, shotsDefaults: UserDefaults?, appDefaults: UserDefaults) -> Bool {
+        override ?? storedCopyToClipboard(in: shotsDefaults) ?? storedCopyToClipboard(in: appDefaults) ?? true
+    }
+
+    static func storedCopyToClipboard(in defaults: UserDefaults?) -> Bool? {
+        defaults?.object(forKey: "copyToClipboard") as? Bool
     }
 
     public var shouldCopyOnClose: Bool = true
@@ -285,12 +290,14 @@ public final class EditorPanel: NSPanel {
         canvasView.endCalloutEditingIfNeeded()
 
         // If no image was ever loaded in this window, do not copy or save empty compositions
-        guard hasImage else {
-            super.close()
-            onClose?()
-            return
+        if hasImage {
+            copyAndSaveOnClose()
         }
+        super.close()
+        onClose?()
+    }
 
+    private func copyAndSaveOnClose() {
         // If preference "copy to clipboard" is set, copy the image with annotations to clipboard
         if shouldCopyOnClose && EditorPanel.isCopyToClipboardEnabled {
             canvasView.copyCompositionToClipboard()
@@ -299,9 +306,6 @@ public final class EditorPanel: NSPanel {
         // Upon closing Impact, save to a numbered file (never overwriting the original) when there are
         // annotations or a crop that no saved file has yet, including edits made after a Save
         saveUnsavedWorkIfNeeded()
-
-        super.close()
-        onClose?()
     }
 
     /// Extensions saveToNextNumberedFile encodes in their own format (everything else is written as PNG)
@@ -355,8 +359,12 @@ public final class EditorPanel: NSPanel {
 
     /// Where untitled images go: the test override, else ~/Pictures, else the home folder
     static var untitledSaveDirectory: URL {
-        fallbackSaveDirectory
-            ?? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory())
+        untitledSaveDirectory(override: fallbackSaveDirectory,
+                              pictures: FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first)
+    }
+
+    static func untitledSaveDirectory(override: URL?, pictures: URL?) -> URL {
+        override ?? pictures ?? URL(fileURLWithPath: NSHomeDirectory())
     }
 
     /// "<baseName>-2.<ext>", or the first higher number no file has yet
@@ -496,11 +504,7 @@ public final class EditorPanel: NSPanel {
             object: clipView,
             queue: .main
         ) { [weak self] _ in
-            guard let self = self, let sv = self.scrollView else { return }
-            if abs(self.canvasView.zoomScale - sv.magnification) > 0.001 {
-                self.canvasView.zoomScale = sv.magnification
-                self.updateMetaLabel()
-            }
+            self?.clipBoundsDidChange()
         })
 
         notificationTokens.append(NotificationCenter.default.addObserver(
@@ -510,6 +514,13 @@ public final class EditorPanel: NSPanel {
         ) { [weak self] _ in
             self?.liveMagnifyDidEnd()
         })
+    }
+
+    /// The clip view scrolled or magnified: the canvas follows a magnification it has not seen yet
+    func clipBoundsDidChange() {
+        guard let sv = scrollView, abs(canvasView.zoomScale - sv.magnification) > 0.001 else { return }
+        canvasView.zoomScale = sv.magnification
+        updateMetaLabel()
     }
 
     /// The document's canvas grew or shrank (elastic margins, crop)
@@ -618,11 +629,7 @@ public final class EditorPanel: NSPanel {
         toolbarView.layoutSubtreeIfNeeded()
         toolbarView.updateResponsiveOverflow()
 
-        NSCursor.arrow.set()
-        if let cv = contentView {
-            invalidateCursorRects(for: cv)
-        }
-        invalidateCursorRects(for: canvasView)
+        refreshCursor()
 
         if EditorPanel.isCopyToClipboardEnabled {
             canvasView.copyCompositionToClipboard()
@@ -683,11 +690,15 @@ public final class EditorPanel: NSPanel {
         sv.layoutSubtreeIfNeeded()
 
         let viewport = sv.contentView.frame.size
-        guard let magnification = Self.fitMagnification(
+        _ = Self.fitMagnification(
             image: document.activeCanvasBounds.size,
             viewport: viewport,
             minMagnification: sv.minMagnification
-        ) else { return }
+        ).map { applyFitMagnification($0, viewport: viewport, in: sv) }
+    }
+
+    /// Sets the fit magnification, centers the canvas and has the canvas and the zoom label follow
+    private func applyFitMagnification(_ magnification: CGFloat, viewport: CGSize, in sv: NSScrollView) {
         sv.magnification = magnification
 
         let docW = canvasView.frame.width
@@ -746,9 +757,7 @@ public final class EditorPanel: NSPanel {
 
     private func setupToolbarActions() {
         toolbarView.onPinToggle = { [weak self] pinned in
-            guard let self = self else { return }
-            self.isPinned = pinned
-            self.level = pinned ? .floating : .normal
+            self?.setPinned(pinned)
         }
 
         toolbarView.onZoomInRequested = { [weak self] in
@@ -772,11 +781,7 @@ public final class EditorPanel: NSPanel {
         }
 
         toolbarView.onSaveRequested = { [weak self] in
-            guard let self = self else { return }
-            self.saveRequested()
-            // Explicitly keep the editor panel open and active
-            self.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            self?.saveButtonPressed()
         }
 
         toolbarView.onOpenRequested = {
@@ -784,9 +789,7 @@ public final class EditorPanel: NSPanel {
         }
 
         toolbarView.onCopyRequested = { [weak self] in // the Copy button (copies once, then the toast)
-            guard let self = self, self.hasImage else { return }
-            self.canvasView.copyCompositionToClipboard()
-            self.showCopiedToClipboardToast()
+            self?.copyButtonPressed()
         }
 
         toolbarView.onPickedColorCopyRequested = { [weak self] in // a click on the color readout
@@ -794,32 +797,66 @@ public final class EditorPanel: NSPanel {
         }
     }
 
+    func setPinned(_ pinned: Bool) {
+        isPinned = pinned
+        level = pinned ? .floating : .normal
+    }
+
+    /// The Save button: saves, then explicitly keeps the editor panel open and active
+    func saveButtonPressed() {
+        saveRequested()
+        bringToFront(self)
+    }
+
+    /// Makes the panel key and the app active after a toolbar save. Tests replace it.
+    var bringToFront: (EditorPanel) -> Void = { panel in
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// The Copy button: copies once, then the toast
+    func copyButtonPressed() {
+        guard hasImage else { return }
+        canvasView.copyCompositionToClipboard()
+        showCopiedToClipboardToast()
+    }
+
+    /// Where a picked color's hex is copied. Tests use a private pasteboard.
+    var pickedColorPasteboard: () -> NSPasteboard = { .general }
+
+    /// The hex to copy for the color readout; nil without an image or a sampled color
+    func pickedColorHex() -> String? {
+        hasImage ? toolbarView.colorReadoutView?.hex : nil
+    }
+
     /// Tab or a click on the color readout: copies the hex of the color under the pointer
     public func copyPickedColor() {
-        guard hasImage, let hex = toolbarView.colorReadoutView?.hex else {
+        guard let hex = pickedColorHex() else {
             NSSound.beep()
             return
         }
-        let pasteboard = NSPasteboard.general
+        let pasteboard = pickedColorPasteboard()
         pasteboard.clearContents()
         pasteboard.setString(hex, forType: .string)
+        showToast("Copied \(hex)")
+    }
+
+    /// Shows `text` in a toast below the toolbar
+    func showToast(_ text: String) {
         guard let container = contentView else { return }
-        EditorToastView.show(in: container, below: toolbarView, text: "Copied \(hex)")
+        EditorToastView.show(in: container, below: toolbarView, text: text)
     }
 
     public func showCopiedToClipboardToast() {
-        guard let container = contentView else { return }
-        EditorToastView.show(in: container, below: toolbarView, text: "Copied to Clipboard")
+        showToast("Copied to Clipboard")
     }
 
     public func showImageSavedToast() {
-        guard let container = contentView else { return }
-        EditorToastView.show(in: container, below: toolbarView, text: "Image Saved")
+        showToast("Image Saved")
     }
 
     public func showSaveFailedToast() {
-        guard let container = contentView else { return }
-        EditorToastView.show(in: container, below: toolbarView, text: "Could Not Save Image")
+        showToast("Could Not Save Image")
     }
 
     override public func magnify(with event: NSEvent) {
@@ -836,19 +873,24 @@ public final class EditorPanel: NSPanel {
 
     public func handleZoomWheel(with event: NSEvent) {
         guard let sv = scrollView, let factor = Self.wheelZoomFactor(for: event) else { return }
+        zoomWheel(sv, by: factor, at: event.locationInWindow)
+    }
 
+    /// Multiplies the magnification by `factor` (within limits), anchored at the pointer
+    private func zoomWheel(_ sv: NSScrollView, by factor: CGFloat, at locationInWindow: NSPoint) {
         let oldMag = sv.magnification
         let newMag = max(sv.minMagnification, min(sv.maxMagnification, oldMag * factor))
         guard newMag != oldMag else { return }
 
-        let clipBounds = sv.contentView.bounds
-        let location = event.locationInWindow
-        let clipPoint = sv.contentView.convert(location, from: nil)
-        let anchor = clipBounds.contains(clipPoint) ? clipPoint : NSPoint(x: clipBounds.midX, y: clipBounds.midY)
-
-        sv.setMagnification(newMag, centeredAt: anchor)
+        let clipPoint = sv.contentView.convert(locationInWindow, from: nil)
+        sv.setMagnification(newMag, centeredAt: Self.zoomAnchor(clipBounds: sv.contentView.bounds, clipPoint: clipPoint))
         canvasView.zoomScale = sv.magnification
         updateMetaLabel()
+    }
+
+    /// The pointer when it is over the clip view, else the clip view's center
+    static func zoomAnchor(clipBounds: NSRect, clipPoint: NSPoint) -> NSPoint {
+        clipBounds.contains(clipPoint) ? clipPoint : NSPoint(x: clipBounds.midX, y: clipBounds.midY)
     }
 
     /// The magnification factor of a Cmd + scroll event; nil when it scrolls by nothing
@@ -866,45 +908,72 @@ public final class EditorPanel: NSPanel {
 
     /// Notched wheel: 15% per line
     static func lineWheelZoomFactor(deltaY: CGFloat, scrollingDeltaY: CGFloat) -> CGFloat? {
-        let delta = deltaY != 0 ? deltaY : scrollingDeltaY
-        guard delta != 0 else { return nil }
-        let steps = deltaY != 0 ? deltaY : (delta > 0 ? 1.0 : -1.0)
-        return pow(1.15, steps)
+        lineWheelSteps(deltaY: deltaY, scrollingDeltaY: scrollingDeltaY).map { pow(1.15, $0) }
+    }
+
+    /// Whole lines scrolled, else one step in the direction of a fractional scroll; nil for no scroll
+    static func lineWheelSteps(deltaY: CGFloat, scrollingDeltaY: CGFloat) -> CGFloat? {
+        guard deltaY == 0 else { return deltaY }
+        return scrollingDeltaY == 0 ? nil : (scrollingDeltaY > 0 ? 1.0 : -1.0)
     }
     // MARK: - Drag and Drop Support
 
     private var dropOverlay: DropOverlayView?
 
+    /// The drop overlay currently shown, if any
+    var dropOverlayView: DropOverlayView? { dropOverlay }
+
     public func showDropTargetOverlay(_ show: Bool) {
         guard hasImage else { return }
         if show {
-            if dropOverlay == nil {
-                guard let container = contentView else { return }
-                let overlay = DropOverlayView()
-                overlay.translatesAutoresizingMaskIntoConstraints = false
-                container.addSubview(overlay, positioned: .above, relativeTo: nil)
-                NSLayoutConstraint.activate([
-                    overlay.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-                    overlay.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-                ])
-                self.dropOverlay = overlay
-            }
+            addDropOverlayIfNeeded()
         } else {
-            dropOverlay?.removeFromSuperview()
-            dropOverlay = nil
+            removeDropOverlay()
         }
+    }
+
+    private func addDropOverlayIfNeeded() {
+        guard dropOverlay == nil, let container = contentView else { return }
+        let overlay = DropOverlayView()
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay, positioned: .above, relativeTo: nil)
+        NSLayoutConstraint.activate([
+            overlay.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            overlay.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+        ])
+        self.dropOverlay = overlay
+    }
+
+    private func removeDropOverlay() {
+        dropOverlay?.removeFromSuperview()
+        dropOverlay = nil
+    }
+
+    /// Opens a dropped image file. Tests replace it.
+    static var openDroppedImage: (URL) -> Void = { ImpactAppCoordinator.shared.openImageFile(url: $0) }
+
+    /// .copy when the drag carries an image file Impact opens, else no operation
+    static func dragOperation(for sender: NSDraggingInfo) -> NSDragOperation {
+        WelcomeDropView.imageURL(on: sender.draggingPasteboard) != nil ? .copy : []
+    }
+
+    /// Opens the dragged image file; false when the drag carries none
+    static func openDraggedImage(_ sender: NSDraggingInfo) -> Bool {
+        guard let url = WelcomeDropView.imageURL(on: sender.draggingPasteboard) else { return false }
+        openDroppedImage(url)
+        return true
     }
 
     public func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if extractImageURL(from: sender) != nil {
+        let operation = Self.dragOperation(for: sender)
+        if operation == .copy {
             showDropTargetOverlay(true)
-            return .copy
         }
-        return []
+        return operation
     }
 
     public func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return extractImageURL(from: sender) != nil ? .copy : []
+        Self.dragOperation(for: sender)
     }
 
     public func draggingExited(_ sender: NSDraggingInfo?) {
@@ -913,13 +982,7 @@ public final class EditorPanel: NSPanel {
 
     public func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         showDropTargetOverlay(false)
-        guard let url = extractImageURL(from: sender) else { return false }
-        ImpactAppCoordinator.shared.openImageFile(url: url)
-        return true
-    }
-
-    private func extractImageURL(from sender: NSDraggingInfo) -> URL? {
-        WelcomeDropView.imageURL(on: sender.draggingPasteboard)
+        return Self.openDraggedImage(sender)
     }
 }
 
@@ -957,15 +1020,15 @@ final class EditorScrollView: NSScrollView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if extractImageURL(from: sender) != nil {
+        let operation = EditorPanel.dragOperation(for: sender)
+        if operation == .copy {
             (window as? EditorPanel)?.showDropTargetOverlay(true)
-            return .copy
         }
-        return []
+        return operation
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return extractImageURL(from: sender) != nil ? .copy : []
+        EditorPanel.dragOperation(for: sender)
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -974,13 +1037,7 @@ final class EditorScrollView: NSScrollView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         (window as? EditorPanel)?.showDropTargetOverlay(false)
-        guard let url = extractImageURL(from: sender) else { return false }
-        ImpactAppCoordinator.shared.openImageFile(url: url)
-        return true
-    }
-
-    private func extractImageURL(from sender: NSDraggingInfo) -> URL? {
-        WelcomeDropView.imageURL(on: sender.draggingPasteboard)
+        return EditorPanel.openDraggedImage(sender)
     }
 }
 
@@ -1035,15 +1092,20 @@ final class DropOverlayView: NSVisualEffectView {
 /// A clip view that centers the document view when it is smaller than the clip view viewport
 final class CenteringClipView: NSClipView {
     override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
-        var rect = super.constrainBoundsRect(proposedBounds)
-        guard let docView = documentView else { return rect }
-        if docView.frame.width < rect.width {
-            rect.origin.x = (docView.frame.width - rect.width) / 2.0
-        }
-        if docView.frame.height < rect.height {
-            rect.origin.y = (docView.frame.height - rect.height) / 2.0
-        }
-        return rect
+        let rect = super.constrainBoundsRect(proposedBounds)
+        return documentView.map { Self.centered(rect, onDocumentSize: $0.frame.size) } ?? rect
+    }
+
+    /// `rect` moved so a document smaller than it sits in its middle (per axis)
+    static func centered(_ rect: NSRect, onDocumentSize doc: NSSize) -> NSRect {
+        var result = rect
+        result.origin.x = centeredOrigin(rect.origin.x, length: rect.width, documentLength: doc.width)
+        result.origin.y = centeredOrigin(rect.origin.y, length: rect.height, documentLength: doc.height)
+        return result
+    }
+
+    static func centeredOrigin(_ origin: CGFloat, length: CGFloat, documentLength: CGFloat) -> CGFloat {
+        documentLength < length ? (documentLength - length) / 2.0 : origin
     }
 
     override func magnify(with event: NSEvent) {

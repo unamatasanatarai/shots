@@ -86,13 +86,11 @@ public final class WelcomePanel: NSPanel {
         if keyCode == 53 { // Escape
             return .close
         }
-        guard modifiers.contains(.command) else { return nil }
-        switch characters?.lowercased() {
-        case "o": return .open
-        case "w": return .close
-        default: return nil
-        }
+        return modifiers.contains(.command) ? characters.flatMap { commandKeys[$0.lowercased()] } : nil
     }
+
+    /// Cmd shortcuts by the (lowercased) characters typed
+    private static let commandKeys: [String: KeyCommand] = ["o": .open, "w": .close]
 
     override public func keyDown(with event: NSEvent) {
         switch Self.keyCommand(keyCode: event.keyCode, modifiers: event.modifierFlags, characters: event.charactersIgnoringModifiers) {
@@ -320,18 +318,15 @@ public final class WelcomeDropView: NSView {
     }
 
     override public func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if extractImageURL(from: sender) != nil {
+        let operation = EditorPanel.dragOperation(for: sender)
+        if operation == .copy {
             isDragTarget = true
-            return .copy
         }
-        return []
+        return operation
     }
 
     override public func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if extractImageURL(from: sender) != nil {
-            return .copy
-        }
-        return []
+        EditorPanel.dragOperation(for: sender)
     }
 
     override public func draggingExited(_ sender: NSDraggingInfo?) {
@@ -340,9 +335,7 @@ public final class WelcomeDropView: NSView {
 
     override public func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         isDragTarget = false
-        guard let url = extractImageURL(from: sender) else { return false }
-        ImpactAppCoordinator.shared.openImageFile(url: url)
-        return true
+        return EditorPanel.openDraggedImage(sender)
     }
 }
 
