@@ -176,24 +176,42 @@ public struct PreferencesView: View {
         settings.saveDirectoryPath = selectedURL.path
     }
 
-    private static let cachedAppLogo: NSImage? = {
-        if let img = NSImage(named: "AppIcon"), img.isValid {
-            return img
-        }
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
-           let img = NSImage(contentsOf: url), img.isValid {
-            return img
-        }
-        if let appIcon = NSApp.applicationIconImage, appIcon.isValid {
-            return appIcon
-        }
-        let fallbackPath = "Resources/AppIcon.png"
-        if FileManager.default.fileExists(atPath: fallbackPath),
-           let img = NSImage(contentsOfFile: fallbackPath) {
-            return img
+    /// The image when it exists and can be drawn
+    static func validImage(_ image: NSImage?) -> NSImage? {
+        guard let image = image, image.isValid else { return nil }
+        return image
+    }
+
+    /// The first image any candidate provides, trying them in order
+    static func firstLogo(from candidates: [() -> NSImage?]) -> NSImage? {
+        for candidate in candidates {
+            if let image = candidate() {
+                return image
+            }
         }
         return nil
-    }()
+    }
+
+    /// AppIcon.png from the bundle's resources
+    static func bundleLogo(_ bundle: Bundle = .main) -> NSImage? {
+        validImage(bundle.url(forResource: "AppIcon", withExtension: "png").flatMap(NSImage.init(contentsOf:)))
+    }
+
+    /// The icon file in the working directory (unbundled development runs)
+    static func fallbackFileLogo(path: String = "Resources/AppIcon.png") -> NSImage? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return NSImage(contentsOfFile: path)
+    }
+
+    /// Logo sources in order of preference: asset catalog, bundled PNG, running app icon, development file
+    static let logoCandidates: [() -> NSImage?] = [
+        { validImage(NSImage(named: "AppIcon")) },
+        { bundleLogo() },
+        { validImage(NSApp.applicationIconImage) },
+        { fallbackFileLogo() }
+    ]
+
+    private static let cachedAppLogo: NSImage? = firstLogo(from: logoCandidates)
 
     public static func loadAppLogo() -> NSImage? {
         return cachedAppLogo
@@ -341,23 +359,22 @@ final class ShortcutRecorder: ObservableObject {
 
     /// Applies one monitored event; returns the event to deliver, or nil to swallow it
     func handle(_ event: NSEvent, for target: Target) -> NSEvent? {
-        switch Self.action(for: event) {
-        case .passThrough:
-            stop()
-            return event
-        case .cancel:
-            stop()
-            return nil
+        let action = Self.action(for: event)
+        guard action != .ignore else { return nil }
+        apply(action, to: target)
+        stop()
+        return action == .passThrough ? event : nil
+    }
+
+    /// The settings change an action makes before recording ends (pass-through and cancel change nothing)
+    func apply(_ action: Action, to target: Target) {
+        switch action {
         case .clear:
             clear(target)
-            stop()
-            return nil
         case let .record(keyCode, modifiers):
             settings.setShortcut(target.slot, keyCode: keyCode, modifiers: modifiers)
-            stop()
-            return nil
-        case .ignore:
-            return nil
+        default:
+            break
         }
     }
 
@@ -369,14 +386,16 @@ final class ShortcutRecorder: ObservableObject {
         return keyAction(keyCode: event.keyCode, carbonMods: KeyCodes.carbonModifiers(from: event.modifierFlags))
     }
 
+    /// Keys with a fixed meaning: Escape cancels, Delete or Forward Delete clears the shortcut
+    static let fixedKeyActions: [UInt16: Action] = [
+        UInt16(kVK_Escape): .cancel,
+        UInt16(kVK_Delete): .clear,
+        UInt16(kVK_ForwardDelete): .clear
+    ]
+
     static func keyAction(keyCode: UInt16, carbonMods: UInt32) -> Action {
-        // Escape cancels
-        if keyCode == UInt16(kVK_Escape) {
-            return .cancel
-        }
-        // Delete or Forward Delete removes/clears the shortcut
-        if keyCode == UInt16(kVK_Delete) || keyCode == UInt16(kVK_ForwardDelete) {
-            return .clear
+        if let fixed = fixedKeyActions[keyCode] {
+            return fixed
         }
         // Require at least one modifier key or a true F-key (F1–F20); arrows, Home/End,
         // Page Up/Down and Help need a modifier, matching what HotkeyManager registers
