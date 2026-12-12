@@ -4508,7 +4508,9 @@ public enum EditorTests {
             let (bigDoc, bigPanel, bigCanvas) = try makeCalloutPanel()
             bigCanvas.setCropSelection(CGRect(x: 0, y: 0, width: 700, height: 500))
             bigCanvas.keyDown(with: key("\r", 36, window: bigPanel))
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+            let bigTarget = EditorPanel.fittedWindowSize(canvas: CGSize(width: 700, height: 500), visibleFrame: screen)
+            let bigDeadline = Date(timeIntervalSinceNow: 2)
+            while bigPanel.frame.size != bigTarget && Date() < bigDeadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02)) }
             assert(bigPanel.frame.size == EditorPanel.fittedWindowSize(canvas: CGSize(width: 700, height: 500), visibleFrame: screen), "Window must fit a crop larger than the minimum")
 
             canvas.keyDown(with: key("z", 6, .command, window: panel))

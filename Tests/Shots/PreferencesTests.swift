@@ -413,7 +413,8 @@ enum PreferencesTests {
             assert(set == noErr)
             assert(HotKeyManager.handleCarbonEvent(event, userData: userData) == noErr)
             assert(fired.isEmpty, "Callbacks run asynchronously on the main queue")
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let firedDeadline = Date().addingTimeInterval(2)
+            while fired.isEmpty && Date() < firedDeadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
             assert(fired == ["ocr"])
         }
 
