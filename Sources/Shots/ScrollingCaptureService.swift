@@ -19,6 +19,84 @@ struct FramePixels {
     var length: Int { data.map { CFDataGetLength($0) } ?? 0 }
 }
 
+/// Two frames of equal width whose pixel bytes are compared for scroll detection
+struct FramePair {
+    let ptr1: UnsafePointer<UInt8>
+    let bpr1: Int
+    let len1: Int
+    let ptr2: UnsafePointer<UInt8>
+    let bpr2: Int
+    let len2: Int
+    let width: Int
+    let height: Int
+
+    /// nil when either frame has no pixel bytes. Width and height are taken from the first frame.
+    init?(_ frame1: FramePixels, _ frame2: FramePixels) {
+        guard let ptr1 = frame1.bytes, let ptr2 = frame2.bytes else { return nil }
+        self.ptr1 = ptr1
+        self.ptr2 = ptr2
+        bpr1 = frame1.bytesPerRow
+        bpr2 = frame2.bytesPerRow
+        len1 = frame1.length
+        len2 = frame2.length
+        width = frame1.width
+        height = frame1.height
+    }
+
+    /// Compares every row in full: sparse content (a few words on a plain background) that
+    /// moved would slip through a sampling grid and the scrolled frame would be dropped
+    func isIdentical() -> Bool {
+        let rowBytes = width * 4
+        guard width > 0 && height > 0, rowsAddressable(rowBytes: rowBytes) else { return false }
+        return !(0..<height).contains { y in memcmp(ptr1 + y * bpr1, ptr2 + y * bpr2, rowBytes) != 0 }
+    }
+
+    /// Both buffers hold `height` rows of at least `rowBytes` bytes
+    func rowsAddressable(rowBytes: Int) -> Bool {
+        bpr1 >= rowBytes && bpr2 >= rowBytes
+            && (height - 1) * bpr1 + rowBytes <= len1 && (height - 1) * bpr2 + rowBytes <= len2
+    }
+
+    /// Average per-sample RGB difference between frame1 moved up by `shift` and frame2, sampled on a grid
+    func sampledDifference(forShift s: Int, window: ScrollingCaptureService.SearchWindow) -> Double {
+        let overlapHeight = height - s
+        var totalDiff: Int64 = 0
+        var sampleCount = 0
+        let rowStep = max(1, overlapHeight / 30)
+        for y in stride(from: 0, to: overlapHeight, by: rowStep) {
+            let row = rowDifference(row1: (y + s) * bpr1, row2: y * bpr2, window: window)
+            totalDiff += row.total
+            sampleCount += row.samples
+        }
+        return Self.average(totalDiff, over: sampleCount)
+    }
+
+    private func rowDifference(row1: Int, row2: Int, window: ScrollingCaptureService.SearchWindow) -> (total: Int64, samples: Int) {
+        var total: Int64 = 0
+        var samples = 0
+        for x in stride(from: window.colStart, to: window.colEnd, by: window.colStep) {
+            if let d = pixelDifference(at: row1 + x * 4, row2 + x * 4) {
+                total += Int64(d)
+                samples += 1
+            }
+        }
+        return (total, samples)
+    }
+
+    /// Sum of the absolute differences of the first three channels, nil when either index is out of bounds
+    func pixelDifference(at idx1: Int, _ idx2: Int) -> Int32? {
+        guard idx1 + 2 < len1 && idx2 + 2 < len2 else { return nil }
+        let d0 = abs(Int32(ptr1[idx1]) - Int32(ptr2[idx2]))
+        let d1 = abs(Int32(ptr1[idx1 + 1]) - Int32(ptr2[idx2 + 1]))
+        let d2 = abs(Int32(ptr1[idx1 + 2]) - Int32(ptr2[idx2 + 2]))
+        return d0 + d1 + d2
+    }
+
+    static func average(_ total: Int64, over count: Int) -> Double {
+        count > 0 ? (Double(total) / Double(count)) : Double.greatestFiniteMagnitude
+    }
+}
+
 /// Builds a scrolling capture incrementally: each frame contributes only its newly revealed rows,
 /// copied out immediately, so captured frames can be released as soon as they are compared.
 /// Rows are appended to one contiguous BGRA buffer that becomes the final image's backing store
@@ -44,12 +122,16 @@ final class ScrollStitcher {
         // Reserve the whole budget once: growing in steps reallocates, briefly holding old and new copies
         // (~2x peak). Untouched pages of the reservation are never committed.
         self.buffer = NSMutableData(capacity: self.maxHeight * bytesPerRow) ?? NSMutableData()
-        if let space = firstFrame.colorSpace, space.model == .rgb {
-            self.colorSpace = space
-        } else {
-            self.colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        }
+        self.colorSpace = Self.rgbColorSpace(of: firstFrame)
         appendRows(of: firstFrame, from: 0, count: firstFrame.height)
+    }
+
+    /// The frame's own RGB colour space, else sRGB (the buffer is always BGRA)
+    static func rgbColorSpace(of image: CGImage) -> CGColorSpace {
+        if let space = image.colorSpace, space.model == .rgb {
+            return space
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     }
 
     /// Appends the bottom `newRows` rows of the frame (the content scrolled into view)
@@ -63,11 +145,16 @@ final class ScrollStitcher {
     private func appendRows(of frame: CGImage, from sourceY: Int, count: Int) {
         guard let buffer = buffer, width > 0 else { return }
         let rows = min(count, maxHeight - height)
-        guard rows > 0 else { return }
         let sliceWidth = min(width, frame.width)
-        guard let crop = frame.cropping(to: CGRect(x: 0, y: sourceY, width: sliceWidth, height: rows)) else { return }
+        guard rows > 0, let crop = frame.cropping(to: CGRect(x: 0, y: sourceY, width: sliceWidth, height: rows)) else { return }
+        render(crop, rows: rows, into: buffer)
+    }
 
-        // Grow the shared buffer and render the new rows straight into its tail
+    /// Grows the shared buffer and renders the crop (`rows` tall, at most `width` wide) straight into its tail,
+    /// then counts the rows; a narrower crop is padded with white. Buffer and height stay unchanged when no
+    /// context could be made.
+    private func render(_ crop: CGImage, rows: Int, into buffer: NSMutableData) {
+        let sliceWidth = crop.width
         let offset = buffer.length
         buffer.increaseLength(by: rows * bytesPerRow) // zero-filled
         let tail = buffer.mutableBytes.advanced(by: offset)
@@ -119,129 +206,94 @@ public final class ScrollingCaptureService {
     /// `expectedShift` (pixels the synthetic scroll should have moved) breaks ties on periodic content
     /// (grids, list separators), where several shifts line up equally well; nil keeps the smallest best shift.
     func detectVerticalOffset(between frame1: FramePixels, and frame2: FramePixels, expectedShift: Int? = nil) -> Int {
-        guard frame1.width > 0 && frame1.height > 0 && frame2.width > 0 && frame2.height > 0 else {
-            return frame2.height
-        }
-        guard frame1.width == frame2.width else { return frame2.height }
-        let width = frame1.width
-        let height = frame1.height
+        guard Self.areComparable(frame1, frame2) else { return frame2.height }
+        guard let pair = FramePair(frame1, frame2) else { return frame1.height }
+        return verticalOffset(in: pair, expectedShift: expectedShift)
+    }
 
-        guard let ptr1 = frame1.bytes, let ptr2 = frame2.bytes else {
-            return height
-        }
+    /// Both frames have pixels and the same width
+    static func areComparable(_ frame1: FramePixels, _ frame2: FramePixels) -> Bool {
+        frame1.width > 0 && frame1.height > 0 && frame2.height > 0 && frame1.width == frame2.width
+    }
 
-        let len1 = frame1.length
-        let len2 = frame2.length
-        let bpr1 = frame1.bytesPerRow
-        let bpr2 = frame2.bytesPerRow
-
+    private func verticalOffset(in pair: FramePair, expectedShift: Int?) -> Int {
         // If frames are identical, shift is 0
-        if areFramesIdentical(ptr1: ptr1, bpr1: bpr1, len1: len1, ptr2: ptr2, bpr2: bpr2, len2: len2, width: width, height: height) {
-            return 0
-        }
-
-        if height <= 5 {
-            return height
-        }
-
-        // Bounded search range: require meaningful overlap to prevent false matches at the boundary
-        let minOverlap = max(1, min(40, height / 3))
-        let maxShift = max(1, min(height - minOverlap, max(500, height / 2)))
-        guard maxShift >= 1 else { return height }
-
-        // Horizontal sample bounds:
-        // Inset by 10px on the left (gutter/line numbers) and 25px on the right (scrollbar thumb)
-        let colStart = (width >= 20) ? 10 : 0
-        let colEnd = (width >= 40) ? (width - 25) : width
-        let colStep = max(1, (colEnd - colStart) / 30)
-
+        if pair.isIdentical() { return 0 }
+        if pair.height <= 5 { return pair.height }
+        let window = SearchWindow(width: pair.width, height: pair.height)
         // 1. Exact full-row matching: finds the shift for sparse content that a sampling grid misses
-        if let exact = exactRowShift(
-            ptr1: ptr1, bpr1: bpr1, len1: len1, ptr2: ptr2, bpr2: bpr2, len2: len2,
-            height: height, colStart: colStart, colEnd: colEnd, maxShift: maxShift, expectedShift: expectedShift
-        ) {
-            return exact
-        }
-
         // 2. Tolerant sampled matching (content re-rendered slightly differently between frames)
+        // Fallback: full frame height when no overlap is found
+        return exactRowShift(in: pair, window: window, expectedShift: expectedShift)
+            ?? sampledShift(in: pair, window: window)
+            ?? pair.height
+    }
 
-        func calcDiff(forShift s: Int) -> Double {
-            let overlapHeight = height - s
-            var totalDiff: Int64 = 0
-            var sampleCount = 0
-            let rowStep = max(1, overlapHeight / 30)
+    /// Where shifts are searched and which columns are compared
+    struct SearchWindow: Equatable {
+        let maxShift: Int
+        let colStart: Int
+        let colEnd: Int
+        let colStep: Int
 
-            for y in stride(from: 0, to: overlapHeight, by: rowStep) {
-                let rowIdx1 = (y + s) * bpr1
-                let rowIdx2 = y * bpr2
+        init(width: Int, height: Int) {
+            // Bounded search range: require meaningful overlap to prevent false matches at the boundary
+            let minOverlap = max(1, min(40, height / 3))
+            maxShift = max(1, min(height - minOverlap, max(500, height / 2)))
+            // Horizontal sample bounds:
+            // Inset by 10px on the left (gutter/line numbers) and 25px on the right (scrollbar thumb)
+            colStart = (width >= 20) ? 10 : 0
+            colEnd = (width >= 40) ? (width - 25) : width
+            colStep = max(1, (colEnd - colStart) / 30)
+        }
+    }
 
-                for x in stride(from: colStart, to: colEnd, by: colStep) {
-                    let idx1 = rowIdx1 + x * 4
-                    let idx2 = rowIdx2 + x * 4
-                    guard idx1 + 2 < len1 && idx2 + 2 < len2 else { continue }
-                    let d0 = abs(Int32(ptr1[idx1]) - Int32(ptr2[idx2]))
-                    let d1 = abs(Int32(ptr1[idx1 + 1]) - Int32(ptr2[idx2 + 1]))
-                    let d2 = abs(Int32(ptr1[idx1 + 2]) - Int32(ptr2[idx2 + 2]))
-                    totalDiff += Int64(d0 + d1 + d2)
-                    sampleCount += 1
-                }
+    /// Best and worst average difference over the shifts tried so far
+    struct ShiftScores {
+        private(set) var best: Int?
+        private(set) var minDifference = Double.greatestFiniteMagnitude
+        private(set) var maxDifference = 0.0
+
+        mutating func record(shift: Int, difference: Double) {
+            if difference < minDifference {
+                minDifference = difference
+                best = shift
             }
-            return sampleCount > 0 ? (Double(totalDiff) / Double(sampleCount)) : Double.greatestFiniteMagnitude
+            maxDifference = max(maxDifference, difference)
         }
 
-        var bestShift = height
-        var minDifference = Double.greatestFiniteMagnitude
-        var maxDifference = 0.0
+        mutating func search<S: Sequence>(_ shifts: S, difference: (Int) -> Double) where S.Element == Int {
+            for shift in shifts {
+                record(shift: shift, difference: difference(shift))
+            }
+        }
 
-        // Coarse-to-fine search when maxShift is large for 3x faster alignment
-        if maxShift > 30 {
+        /// Coarse-to-fine search when maxShift is large for 3x faster alignment
+        mutating func searchCoarseToFine(through maxShift: Int, difference: (Int) -> Double) {
             let step = 3
-            var coarseBest = 1
-            for shift in stride(from: 1, through: maxShift, by: step) {
-                let avgDiff = calcDiff(forShift: shift)
-                if avgDiff < minDifference {
-                    minDifference = avgDiff
-                    coarseBest = shift
-                    bestShift = shift
-                }
-                if avgDiff > maxDifference {
-                    maxDifference = avgDiff
-                }
-            }
+            search(stride(from: 1, through: maxShift, by: step), difference: difference)
             // Refine in a tight window around coarse best
-            let refineMin = max(1, coarseBest - step)
-            let refineMax = min(maxShift, coarseBest + step)
-            for shift in refineMin...refineMax where shift != coarseBest {
-                let avgDiff = calcDiff(forShift: shift)
-                if avgDiff < minDifference {
-                    minDifference = avgDiff
-                    bestShift = shift
-                }
-                if avgDiff > maxDifference {
-                    maxDifference = avgDiff
-                }
-            }
+            let coarseBest = best ?? 1
+            let refine = max(1, coarseBest - step)...min(maxShift, coarseBest + step)
+            search(refine.filter { $0 != coarseBest }, difference: difference)
+        }
+
+        /// Match validation: low average difference and distinct contrast against non-matching shifts
+        var match: Int? {
+            minDifference < 35.0 && (maxDifference - minDifference >= 2.0) ? best : nil
+        }
+    }
+
+    private func sampledShift(in pair: FramePair, window: SearchWindow) -> Int? {
+        var scores = ShiftScores()
+        let difference = { (shift: Int) in pair.sampledDifference(forShift: shift, window: window) }
+        if window.maxShift > 30 {
+            scores.searchCoarseToFine(through: window.maxShift, difference: difference)
         } else {
             // Exact single-pixel precision search for small ranges
-            for shift in 1...maxShift {
-                let avgDiff = calcDiff(forShift: shift)
-                if avgDiff < minDifference {
-                    minDifference = avgDiff
-                    bestShift = shift
-                }
-                if avgDiff > maxDifference {
-                    maxDifference = avgDiff
-                }
-            }
+            scores.search(1...window.maxShift, difference: difference)
         }
-
-        // Match validation: low average difference and distinct contrast against non-matching shifts
-        if minDifference < 35.0 && (maxDifference - minDifference >= 2.0) {
-            return bestShift
-        }
-
-        // Fallback: return full frame height if no overlap found
-        return height
+        return scores.match
     }
 
     /// Hashes each row's pixels in [colStart, colEnd) and flags rows that carry content
@@ -266,96 +318,106 @@ public final class ScrollingCaptureService {
         return (hashes, informative)
     }
 
+    typealias ShiftCandidate = (shift: Int, matches: Int)
+
     /// Smallest-ambiguity exact shift: the shift where (nearly) every content row of the overlap
     /// matches byte-for-byte. Returns nil when no shift matches well enough (caller falls back
     /// to the tolerant sampled search).
-    private func exactRowShift(
-        ptr1: UnsafePointer<UInt8>, bpr1: Int, len1: Int,
-        ptr2: UnsafePointer<UInt8>, bpr2: Int, len2: Int,
-        height: Int, colStart: Int, colEnd: Int, maxShift: Int, expectedShift: Int? = nil
-    ) -> Int? {
-        guard let sig1 = rowSignatures(ptr: ptr1, bpr: bpr1, len: len1, height: height, colStart: colStart, colEnd: colEnd),
-              let sig2 = rowSignatures(ptr: ptr2, bpr: bpr2, len: len2, height: height, colStart: colStart, colEnd: colEnd) else {
+    private func exactRowShift(in pair: FramePair, window: SearchWindow, expectedShift: Int?) -> Int? {
+        let height = pair.height
+        guard let sig1 = rowSignatures(ptr: pair.ptr1, bpr: pair.bpr1, len: pair.len1, height: height, colStart: window.colStart, colEnd: window.colEnd),
+              let sig2 = rowSignatures(ptr: pair.ptr2, bpr: pair.bpr2, len: pair.len2, height: height, colStart: window.colStart, colEnd: window.colEnd) else {
             return nil
         }
         // Flat frames (no content rows at all) carry no alignment information
         guard sig1.informative.contains(true) || sig2.informative.contains(true) else { return nil }
+        let candidates = Self.shiftCandidates(sig1, sig2, height: height, maxShift: window.maxShift)
+        return Self.pickShift(from: candidates, expectedShift: expectedShift)
+    }
 
-        // Every shift where (nearly) all content rows of the overlap line up, with its match count
-        var candidates: [(shift: Int, matches: Int)] = []
+    /// Every shift where (nearly) all content rows of the overlap line up, with its match count
+    static func shiftCandidates(
+        _ sig1: (hashes: [Int], informative: [Bool]), _ sig2: (hashes: [Int], informative: [Bool]),
+        height: Int, maxShift: Int
+    ) -> [ShiftCandidate] {
         sig1.hashes.withUnsafeBufferPointer { h1 in
         sig2.hashes.withUnsafeBufferPointer { h2 in
         sig1.informative.withUnsafeBufferPointer { i1 in
         sig2.informative.withUnsafeBufferPointer { i2 in
+            let rows = RowSignatures(h1: h1, h2: h2, i1: i1, i2: i2)
             // Shift 0 too: the byte-identity check fails on any animated pixel (blinking caret, spinner,
             // flashing overlay scrollbar), yet the page did not move
-            for shift in 0...maxShift {
-                var considered = 0
-                var matches = 0
-                var y = 0
-                let overlap = height - shift
-                while y < overlap {
-                    let a = y + shift
-                    if i1[a] || i2[y] {
-                        considered += 1
-                        if h1[a] == h2[y] { matches += 1 }
-                    }
-                    y += 1
+            return (0...maxShift).compactMap { shift in rows.candidate(forShift: shift, height: height) }
+        }
+        }
+        }
+        }
+    }
+
+    /// Row hashes and content flags of both frames
+    struct RowSignatures {
+        let h1: UnsafeBufferPointer<Int>
+        let h2: UnsafeBufferPointer<Int>
+        let i1: UnsafeBufferPointer<Bool>
+        let i2: UnsafeBufferPointer<Bool>
+
+        /// Content rows of the overlap at `shift`, and how many of them match exactly
+        func rowMatches(forShift shift: Int, height: Int) -> (considered: Int, matches: Int) {
+            var considered = 0
+            var matches = 0
+            var y = 0
+            let overlap = height - shift
+            while y < overlap {
+                let a = y + shift
+                if i1[a] || i2[y] {
+                    considered += 1
+                    matches += h1[a] == h2[y] ? 1 : 0
                 }
-                // Require at least two content rows and >= 95% of the content rows to line up
-                guard considered >= 2, matches * 100 >= considered * 95 else { continue }
-                candidates.append((shift, matches))
+                y += 1
             }
+            return (considered, matches)
         }
+
+        func candidate(forShift shift: Int, height: Int) -> ShiftCandidate? {
+            let counts = rowMatches(forShift: shift, height: height)
+            return ScrollingCaptureService.isAligned(considered: counts.considered, matches: counts.matches)
+                ? (shift, counts.matches) : nil
         }
-        }
-        }
+    }
+
+    /// Require at least two content rows and >= 95% of the content rows to line up
+    static func isAligned(considered: Int, matches: Int) -> Bool {
+        considered >= 2 && matches * 100 >= considered * 95
+    }
+
+    /// Chooses among the aligned shifts
+    static func pickShift(from candidates: [ShiftCandidate], expectedShift: Int?) -> Int? {
         // No movement wins when it explains at least as much content as any real shift: at the bottom of a
         // periodic page (grid, ruled rows) every period multiple lines up too, but the page did not move
         let bestPositiveMatches = candidates.filter { $0.shift > 0 }.map(\.matches).max() ?? 0
         if let still = candidates.first(where: { $0.shift == 0 }), still.matches >= bestPositiveMatches {
             return 0
         }
-        if let expected = expectedShift, expected > 0 {
-            // The scroll that was actually posted decides between equally good periodic alignments, but only
-            // close to it: a shorter final scroll must not be pulled to a period multiple near `expected`
-            // (Match counts are not compared across shifts: a smaller shift has more overlap, so more matches.)
-            let near = candidates.filter { $0.shift > 0 && abs($0.shift - expected) <= expected / 2 }
-            if let pick = near.min(by: { a, b in
-                let da = abs(a.shift - expected), db = abs(b.shift - expected)
-                return da != db ? da < db : a.matches > b.matches
-            }) {
-                return pick.shift
-            }
-        }
-        // Prefer the alignment that explains the most content (smallest shift on ties)
-        var best: (shift: Int, matches: Int)?
-        for c in candidates where c.shift > 0 && c.matches > (best?.matches ?? 0) { best = c }
-        return best?.shift
+        return shiftNearest(expectedShift, in: candidates) ?? mostMatchingShift(in: candidates)
     }
 
-    private func areFramesIdentical(
-        ptr1: UnsafePointer<UInt8>,
-        bpr1: Int,
-        len1: Int,
-        ptr2: UnsafePointer<UInt8>,
-        bpr2: Int,
-        len2: Int,
-        width: Int,
-        height: Int
-    ) -> Bool {
-        guard width > 0 && height > 0 else { return false }
-        // Compare every row in full: sparse content (a few words on a plain background) that
-        // moved would slip through a sampling grid and the scrolled frame would be dropped
-        let rowBytes = width * 4
-        guard bpr1 >= rowBytes && bpr2 >= rowBytes else { return false }
-        guard (height - 1) * bpr1 + rowBytes <= len1 && (height - 1) * bpr2 + rowBytes <= len2 else { return false }
-        for y in 0..<height {
-            if memcmp(ptr1 + y * bpr1, ptr2 + y * bpr2, rowBytes) != 0 {
-                return false
-            }
-        }
-        return true
+    /// The scroll that was actually posted decides between equally good periodic alignments, but only
+    /// close to it: a shorter final scroll must not be pulled to a period multiple near `expected`
+    /// (Match counts are not compared across shifts: a smaller shift has more overlap, so more matches.)
+    static func shiftNearest(_ expectedShift: Int?, in candidates: [ShiftCandidate]) -> Int? {
+        guard let expected = expectedShift, expected > 0 else { return nil }
+        let near = candidates.filter { $0.shift > 0 && abs($0.shift - expected) <= expected / 2 }
+        return near.min(by: { a, b in
+            let da = abs(a.shift - expected), db = abs(b.shift - expected)
+            return da != db ? da < db : a.matches > b.matches
+        })?.shift
+    }
+
+    /// Prefer the alignment that explains the most content (smallest shift on ties)
+    static func mostMatchingShift(in candidates: [ShiftCandidate]) -> Int? {
+        var best: ShiftCandidate?
+        for c in candidates where c.shift > 0 && c.matches > (best?.matches ?? 0) { best = c }
+        return best?.shift
     }
 
     // MARK: - Frame Stitching & Height Clamping
@@ -369,19 +431,24 @@ public final class ScrollingCaptureService {
         }
 
         let stitcher = ScrollStitcher(firstFrame: firstFrame, maxHeight: maxHeight)
+        appendScrolledRows(of: frames[1...], after: firstFrame, to: stitcher)
+        return stitcher.makeImage() ?? clampImageHeight(firstFrame, maxHeight: maxHeight)
+    }
+
+    /// Appends each frame's newly revealed rows (relative to the frame before it) until the stitcher is full
+    private func appendScrolledRows(of frames: ArraySlice<CGImage>, after firstFrame: CGImage, to stitcher: ScrollStitcher) {
         var previous = FramePixels(firstFrame)
-        for i in 1..<frames.count {
+        for frame in frames {
             if stitcher.isFull { break }
             autoreleasepool {
-                let current = FramePixels(frames[i])
+                let current = FramePixels(frame)
                 let shift = detectVerticalOffset(between: previous, and: current)
                 previous = current
                 // Identical frame: skip duplicate
                 guard shift > 0 else { return }
-                stitcher.append(frames[i], newRows: shift)
+                stitcher.append(frame, newRows: shift)
             }
         }
-        return stitcher.makeImage() ?? clampImageHeight(firstFrame, maxHeight: maxHeight)
     }
 
     /// Enforces height clamping on any single image at maxAllowedHeight (20,000 px).

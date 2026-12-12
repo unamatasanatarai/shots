@@ -9,6 +9,17 @@ public struct LastCaptureRecord: Equatable {
         case ocr(rect: NSRect, screenFrame: NSRect, displayID: CGDirectDisplayID)
         /// A single window picked by clicking during area (isOCR false) or OCR (isOCR true) selection
         case window(windowID: CGWindowID, screenFrame: NSRect, isOCR: Bool)
+
+        /// The frame of the screen the capture was taken on; nil for fullscreen (follows the active screen)
+        public var screenFrame: NSRect? {
+            switch self {
+            case .fullscreen:
+                return nil
+            case .region(_, let screenFrame, _), .scrolling(_, let screenFrame, _), .ocr(_, let screenFrame, _),
+                 .window(_, let screenFrame, _):
+                return screenFrame
+            }
+        }
     }
 
     public let mode: Mode
@@ -66,7 +77,13 @@ public final class CaptureManager {
     }
 
     /// Bumped (main thread) for each OCR started; only the newest one's result reaches the clipboard
-    private static var ocrGeneration = 0
+    private(set) static var ocrGeneration = 0
+
+    /// Starts a new OCR generation and returns it
+    static func nextOCRGeneration() -> Int {
+        ocrGeneration += 1
+        return ocrGeneration
+    }
 
     private func executeOCRRecognition(completion: ((RecognitionItem?) -> Void)? = nil) {
         guard PermissionsManager.shared.ensurePermissions(for: "OCR Recognition") else {
@@ -78,23 +95,40 @@ public final class CaptureManager {
                 completion?(nil)
                 return
             }
-            Self.ocrGeneration += 1
-            let generation = Self.ocrGeneration
-            RecognitionService.shared.recognizeUnifiedAsync(in: image) { result in
-                switch result {
-                case .success(let item):
-                    // A slower, older recognition must not overwrite the clipboard after a newer one
-                    if let recognized = item, generation == Self.ocrGeneration {
-                        RecognitionService.shared.copyPayloadToPasteboard(recognized)
-                        OCRNotificationController.shared.show(snippet: recognized.payload)
-                        NSLog("OCR Recognition succeeded (%@): %@", recognized.type.rawValue, recognized.payload)
-                    }
-                    completion?(item)
-                case .failure(let err):
-                    NSLog("OCR Recognition error: %@", err.localizedDescription)
-                    completion?(nil)
-                }
+            Self.recognize(image, label: "OCR Recognition", completion: completion)
+        }
+    }
+
+    /// Runs unified recognition on a captured image as a new OCR generation
+    private static func recognize(_ image: CGImage, label: String, completion: ((RecognitionItem?) -> Void)?) {
+        let generation = nextOCRGeneration()
+        RecognitionService.shared.recognizeUnifiedAsync(in: image) { result in
+            handleRecognitionResult(result, generation: generation, label: label, publish: publishRecognized, completion: completion)
+        }
+    }
+
+    /// Copies a recognized payload to the clipboard and shows the OCR notification
+    private static func publishRecognized(_ recognized: RecognitionItem) {
+        RecognitionService.shared.copyPayloadToPasteboard(recognized)
+        OCRNotificationController.shared.show(snippet: recognized.payload)
+    }
+
+    /// Delivers a finished recognition: a found item is published only when its generation is still the newest
+    static func handleRecognitionResult(
+        _ result: Result<RecognitionItem?, Error>, generation: Int, label: String,
+        publish: (RecognitionItem) -> Void, completion: ((RecognitionItem?) -> Void)?
+    ) {
+        switch result {
+        case .success(let item):
+            // A slower, older recognition must not overwrite the clipboard after a newer one
+            if let recognized = item, generation == ocrGeneration {
+                publish(recognized)
+                NSLog("%@ succeeded (%@): %@", label, recognized.type.rawValue, recognized.payload)
             }
+            completion?(item)
+        case .failure(let err):
+            NSLog("%@ error: %@", label, err.localizedDescription)
+            completion?(nil)
         }
     }
 
@@ -164,14 +198,33 @@ public final class CaptureManager {
     public func captureFullscreen(screen: NSScreen? = nil, delay: Int? = nil) {
         guard PermissionsManager.shared.ensurePermissions(for: "Fullscreen Screenshot") else { return }
         let delaySeconds = delay ?? AppSettings.shared.captureDelaySeconds
-        if delaySeconds > 0 {
-            let targetScreen = screen ?? CaptureService.shared.activeScreen() ?? NSScreen.main
-            CountdownHUDController.shared.startCountdown(seconds: delaySeconds, screen: targetScreen) { [weak self] in
-                self?.executeFullscreenCapture(screen: screen)
-            }
-        } else {
-            executeFullscreenCapture(screen: screen)
+        Self.afterCountdown(
+            seconds: delaySeconds,
+            screen: { Self.countdownScreen(explicit: screen, active: CaptureService.shared.activeScreen) }
+        ) { [weak self] in
+            self?.executeFullscreenCapture(screen: screen)
         }
+    }
+
+    /// Runs `action` after a countdown HUD on `screen()` when `seconds` > 0, otherwise at once
+    private static func afterCountdown(seconds: Int, screen: () -> NSScreen?, action: @escaping () -> Void) {
+        if seconds > 0 {
+            CountdownHUDController.shared.startCountdown(seconds: seconds, screen: screen(), onComplete: action)
+        } else {
+            action()
+        }
+    }
+
+    /// Screen for a fullscreen countdown: the requested one, else the active one, else the main screen
+    static func countdownScreen(explicit: NSScreen?, active: () -> NSScreen?) -> NSScreen? {
+        explicit ?? active() ?? NSScreen.main
+    }
+
+    /// Screen for a repeat countdown: the active one for fullscreen, else the recorded screen
+    /// (each falling back to the main screen)
+    static func countdownScreen(for mode: LastCaptureRecord.Mode, screens: [NSScreen], active: () -> NSScreen?) -> NSScreen? {
+        guard let screenFrame = mode.screenFrame else { return active() ?? NSScreen.main }
+        return screens.first { $0.frame == screenFrame } ?? NSScreen.main
     }
 
     public func repeatPreviousScreenshot(ocrCompletion: ((RecognitionItem?) -> Void)? = nil) {
@@ -180,22 +233,11 @@ public final class CaptureManager {
             return
         }
 
-        let delaySeconds = AppSettings.shared.captureDelaySeconds
-        if delaySeconds > 0 {
-            let targetScreen: NSScreen? = {
-                switch last.mode {
-                case .fullscreen:
-                    return CaptureService.shared.activeScreen() ?? NSScreen.main
-                case .region(_, let screenFrame, _), .scrolling(_, let screenFrame, _), .ocr(_, let screenFrame, _),
-                     .window(_, let screenFrame, _):
-                    return NSScreen.screens.first { $0.frame == screenFrame } ?? NSScreen.main
-                }
-            }()
-            CountdownHUDController.shared.startCountdown(seconds: delaySeconds, screen: targetScreen) { [weak self] in
-                self?.executeRepeatCapture(last, ocrCompletion: ocrCompletion)
-            }
-        } else {
-            executeRepeatCapture(last, ocrCompletion: ocrCompletion)
+        Self.afterCountdown(
+            seconds: AppSettings.shared.captureDelaySeconds,
+            screen: { Self.countdownScreen(for: last.mode, screens: NSScreen.screens, active: CaptureService.shared.activeScreen) }
+        ) { [weak self] in
+            self?.executeRepeatCapture(last, ocrCompletion: ocrCompletion)
         }
     }
 
@@ -257,23 +299,7 @@ public final class CaptureManager {
     }
 
     private func recognizeRepeated(_ image: CGImage, ocrCompletion: ((RecognitionItem?) -> Void)?) {
-        Self.ocrGeneration += 1
-        let generation = Self.ocrGeneration
-        RecognitionService.shared.recognizeUnifiedAsync(in: image) { result in
-            switch result {
-            case .success(let item):
-                // A slower, older recognition must not overwrite the clipboard after a newer one
-                if let recognized = item, generation == Self.ocrGeneration {
-                    RecognitionService.shared.copyPayloadToPasteboard(recognized)
-                    OCRNotificationController.shared.show(snippet: recognized.payload)
-                    NSLog("Repeated OCR Recognition succeeded (%@): %@", recognized.type.rawValue, recognized.payload)
-                }
-                ocrCompletion?(item)
-            case .failure(let err):
-                NSLog("Repeated OCR Recognition error: %@", err.localizedDescription)
-                ocrCompletion?(nil)
-            }
-        }
+        Self.recognize(image, label: "Repeated OCR Recognition", completion: ocrCompletion)
     }
 
     private func executeFullscreenCapture(screen: NSScreen? = nil) {
@@ -324,38 +350,62 @@ public final class CaptureManager {
         // Perform encoding, save to destination, and launch Impact with the fresh file
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-
-            // 1. Format-aware image encoding (PNG / JPG)
-            guard let encodedData = saveService.encodeImage(cgImage, format: format, quality: snapshot.jpgCompressionFactor) else {
-                NSLog("Failed to encode bitmap into format: %@", format.rawValue)
-                return
-            }
-
-            // 2. Disk Persistence: save to destination folder
-            let savedFileURL = self.saveImageToDisk(data: encodedData, format: format, settings: settings)
-
-            // 3. Launch Impact with the freshly saved file (or fallback to memory image if disk save failed)
-            DispatchQueue.main.async {
-                if let fileURL = savedFileURL {
-                    ImpactLauncher.shared.openImageFile(url: fileURL)
-                } else {
-                    ImpactLauncher.shared.openImpact(with: cgImage)
-                }
-            }
-
-            // 4. System Pasteboard Synchronization
-            if snapshot.copyToClipboard {
-                DispatchQueue.main.async {
-                    if format == .png {
-                        saveService.copyToPasteboard(image: cgImage, pngData: encodedData, fileURL: savedFileURL)
-                    } else {
-                        // Promise only the (much smaller) JPG bytes, decoded if something pastes: capturing the
-                        // CGImage would pin the raw bitmap (hundreds of MB for a scroll capture) until the
-                        // clipboard changes. Pasted pixels then match the saved JPG.
-                        LazyImagePasteboard.write(pngData: nil) { LazyImagePasteboard.decodeImage(from: encodedData) }
+            Self.runCapturePipeline(
+                cgImage, format: format, copyToClipboard: snapshot.copyToClipboard,
+                encode: { saveService.encodeImage($0, format: format, quality: snapshot.jpgCompressionFactor) },
+                save: { self.saveImageToDisk(data: $0, format: format, settings: settings) },
+                present: { savedFileURL in
+                    DispatchQueue.main.async { Self.openInImpact(cgImage, savedFileURL: savedFileURL) }
+                },
+                copy: { encodedData, savedFileURL in
+                    DispatchQueue.main.async {
+                        Self.copyToClipboard(cgImage, encodedData: encodedData, format: format, savedFileURL: savedFileURL, saveService: saveService)
                     }
                 }
-            }
+            )
+        }
+    }
+
+    /// Encode, save, present, then (if enabled) copy, with each side effect injected
+    static func runCapturePipeline(
+        _ cgImage: CGImage, format: ImageFormat, copyToClipboard: Bool,
+        encode: (CGImage) -> Data?, save: (Data) -> URL?,
+        present: (URL?) -> Void, copy: (Data, URL?) -> Void
+    ) {
+        // 1. Format-aware image encoding (PNG / JPG)
+        guard let encodedData = encode(cgImage) else {
+            NSLog("Failed to encode bitmap into format: %@", format.rawValue)
+            return
+        }
+
+        // 2. Disk Persistence: save to destination folder
+        let savedFileURL = save(encodedData)
+
+        // 3. Launch Impact with the freshly saved file (or fallback to memory image if disk save failed)
+        present(savedFileURL)
+
+        // 4. System Pasteboard Synchronization
+        if copyToClipboard {
+            copy(encodedData, savedFileURL)
+        }
+    }
+
+    private static func openInImpact(_ cgImage: CGImage, savedFileURL: URL?) {
+        if let fileURL = savedFileURL {
+            ImpactLauncher.shared.openImageFile(url: fileURL)
+        } else {
+            ImpactLauncher.shared.openImpact(with: cgImage)
+        }
+    }
+
+    private static func copyToClipboard(_ cgImage: CGImage, encodedData: Data, format: ImageFormat, savedFileURL: URL?, saveService: SaveService) {
+        if format == .png {
+            saveService.copyToPasteboard(image: cgImage, pngData: encodedData, fileURL: savedFileURL)
+        } else {
+            // Promise only the (much smaller) JPG bytes, decoded if something pastes: capturing the
+            // CGImage would pin the raw bitmap (hundreds of MB for a scroll capture) until the
+            // clipboard changes. Pasted pixels then match the saved JPG.
+            LazyImagePasteboard.write(pngData: nil) { LazyImagePasteboard.decodeImage(from: encodedData) }
         }
     }
 
