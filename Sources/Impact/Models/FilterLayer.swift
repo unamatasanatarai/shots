@@ -82,72 +82,72 @@ public final class FilterLayer: AnnotationLayer {
 
     /// 8 handle points per rectangle (matching RectangleLayer rules)
     public func getHandlePoints() -> [CGPoint] {
-        var points: [CGPoint] = []
-        for r in rects {
-            let minX = r.minX, midX = r.midX, maxX = r.maxX
-            let minY = r.minY, midY = r.midY, maxY = r.maxY
-            points.append(CGPoint(x: minX, y: minY)) // 0: Top-Left
-            points.append(CGPoint(x: midX, y: minY)) // 1: Top-Center
-            points.append(CGPoint(x: maxX, y: minY)) // 2: Top-Right
-            points.append(CGPoint(x: maxX, y: midY)) // 3: Mid-Right
-            points.append(CGPoint(x: maxX, y: maxY)) // 4: Bottom-Right
-            points.append(CGPoint(x: midX, y: maxY)) // 5: Bottom-Center
-            points.append(CGPoint(x: minX, y: maxY)) // 6: Bottom-Left
-            points.append(CGPoint(x: minX, y: midY))  // 7: Mid-Left
-        }
-        return points
+        rects.flatMap(Self.handlePoints(of:))
+    }
+
+    /// The 8 handle points of `r`, clockwise from the top-left corner
+    static func handlePoints(of r: CGRect) -> [CGPoint] {
+        let minX = r.minX, midX = r.midX, maxX = r.maxX
+        let minY = r.minY, midY = r.midY, maxY = r.maxY
+        return [
+            CGPoint(x: minX, y: minY), // 0: Top-Left
+            CGPoint(x: midX, y: minY), // 1: Top-Center
+            CGPoint(x: maxX, y: minY), // 2: Top-Right
+            CGPoint(x: maxX, y: midY), // 3: Mid-Right
+            CGPoint(x: maxX, y: maxY), // 4: Bottom-Right
+            CGPoint(x: midX, y: maxY), // 5: Bottom-Center
+            CGPoint(x: minX, y: maxY), // 6: Bottom-Left
+            CGPoint(x: minX, y: midY)  // 7: Mid-Left
+        ]
+    }
+
+    /// The selected rect, when the selection index is valid
+    var selectedRect: CGRect? {
+        guard let idx = selectedRectIndex, rects.indices.contains(idx) else { return nil }
+        return rects[idx]
     }
 
     public func getHandlePointsForSelected() -> [CGPoint] {
-        if let idx = selectedRectIndex, idx >= 0 && idx < rects.count {
-            let r = rects[idx]
-            let minX = r.minX, midX = r.midX, maxX = r.maxX
-            let minY = r.minY, midY = r.midY, maxY = r.maxY
-            return [
-                CGPoint(x: minX, y: minY), // 0: Top-Left
-                CGPoint(x: midX, y: minY), // 1: Top-Center
-                CGPoint(x: maxX, y: minY), // 2: Top-Right
-                CGPoint(x: maxX, y: midY), // 3: Mid-Right
-                CGPoint(x: maxX, y: maxY), // 4: Bottom-Right
-                CGPoint(x: midX, y: maxY), // 5: Bottom-Center
-                CGPoint(x: minX, y: maxY), // 6: Bottom-Left
-                CGPoint(x: minX, y: midY)  // 7: Mid-Left
-            ]
-        }
-        return getHandlePoints()
+        selectedRect.map(Self.handlePoints(of:)) ?? getHandlePoints()
     }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
         guard getBoundingBox().insetBy(dx: -12, dy: -12).contains(point) else { return nil }
-        let handles = getHandlePoints()
-        let hitRadius = max(radius, 10.0)
-        let hitRadiusSq = hitRadius * hitRadius
-        for (i, hp) in handles.enumerated() {
-            let dx = point.x - hp.x
-            let dy = point.y - hp.y
-            if dx * dx + dy * dy <= hitRadiusSq {
-                return i // no side effects: hover calls this; the press selects the rect (index / 8)
-            }
-        }
-        return nil
+        // No side effects: hover calls this; the press selects the rect (index / 8)
+        return firstHandle(getHandlePoints(), near: point, radius: max(radius, 10.0))
     }
 
     public func move(by delta: CGPoint) {
-        let idx = selectedRectIndex ?? (rects.count - 1)
-        if idx >= 0 && idx < rects.count {
-            let moved = rects[idx]
-            rects[idx].origin.x += delta.x
-            rects[idx].origin.y += delta.y
-            // Text found inside the moved area moves with it
-            detectedTextRects = detectedTextRects.map { moved.intersects($0) ? $0.offsetBy(dx: delta.x, dy: delta.y) : $0 }
+        if let idx = movingRectIndex {
+            moveRect(at: idx, by: delta)
         } else {
-            for i in 0..<rects.count {
-                rects[i].origin.x += delta.x
-                rects[i].origin.y += delta.y
-            }
-            detectedTextRects = detectedTextRects.map { $0.offsetBy(dx: delta.x, dy: delta.y) }
+            moveAllRects(by: delta)
         }
         _cachedBoundingBox = nil
+    }
+
+    /// The rect a move drags: the selected one, else the last; nil when that index is out of range
+    var movingRectIndex: Int? {
+        let idx = selectedRectIndex ?? (rects.count - 1)
+        return rects.indices.contains(idx) ? idx : nil
+    }
+
+    /// Moves one rect, and the text found inside it
+    private func moveRect(at idx: Int, by delta: CGPoint) {
+        let moved = rects[idx]
+        rects[idx].origin.x += delta.x
+        rects[idx].origin.y += delta.y
+        // Text found inside the moved area moves with it
+        detectedTextRects = detectedTextRects.map { moved.intersects($0) ? $0.offsetBy(dx: delta.x, dy: delta.y) : $0 }
+    }
+
+    /// Moves every rect and all the text found
+    private func moveAllRects(by delta: CGPoint) {
+        for i in 0..<rects.count {
+            rects[i].origin.x += delta.x
+            rects[i].origin.y += delta.y
+        }
+        detectedTextRects = detectedTextRects.map { $0.offsetBy(dx: delta.x, dy: delta.y) }
     }
 
     public func updateHandle(index: Int, to point: CGPoint) {
@@ -353,8 +353,11 @@ public final class FilterLayer: AnnotationLayer {
 
     /// Returns a cached filtered image whose rect contains `area`, filtering a padded rect on a miss
     private func filteredImage(covering area: CGRect, of originalImage: CGImage, imageBounds: CGRect) -> FilterCacheEntry? {
-        if let hit = takeCachedEntry(covering: area, of: originalImage) { return hit }
+        takeCachedEntry(covering: area, of: originalImage) ?? newFilteredEntry(covering: area, of: originalImage, imageBounds: imageBounds)
+    }
 
+    /// Filters a padded rect around `area` and caches the result; nil when it cannot be cropped or filtered
+    private func newFilteredEntry(covering area: CGRect, of originalImage: CGImage, imageBounds: CGRect) -> FilterCacheEntry? {
         let padded = Self.paddedFilterRect(around: area, in: imageBounds)
         guard let crop = Self.crop(originalImage, to: padded),
               let image = filtered(crop, size: padded.size, colorSpace: Self.workingColorSpace(of: originalImage)) else { return nil }
@@ -415,16 +418,18 @@ public final class FilterLayer: AnnotationLayer {
     }
 
     /// Gaussian blur using CoreImage, with a downscale/upscale fallback
-    static func blurred(_ crop: CGImage, size: CGSize, radius: CGFloat, colorSpace: CGColorSpace) -> CGImage? {
-        if let blurFilter = CIFilter(name: "CIGaussianBlur") {
-            blurFilter.setValue(CIImage(cgImage: crop).clampedToExtent(), forKey: kCIInputImageKey)
-            blurFilter.setValue(radius, forKey: kCIInputRadiusKey)
-            if let output = blurFilter.outputImage,
-               let image = sharedCIContext.createCGImage(output, from: CGRect(x: 0, y: 0, width: size.width, height: size.height)) {
-                return image
-            }
-        }
-        return downscale(crop, width: max(1, Int(size.width / 8.0)), height: max(1, Int(size.height / 8.0)), colorSpace: colorSpace, quality: .low)
+    static func blurred(_ crop: CGImage, size: CGSize, radius: CGFloat, colorSpace: CGColorSpace, filterName: String = "CIGaussianBlur") -> CGImage? {
+        coreImageBlurred(crop, size: size, radius: radius, filterName: filterName)
+            ?? downscale(crop, width: max(1, Int(size.width / 8.0)), height: max(1, Int(size.height / 8.0)), colorSpace: colorSpace, quality: .low)
+    }
+
+    /// The crop blurred by the Core Image filter `filterName`; nil when there is no such filter or it fails
+    static func coreImageBlurred(_ crop: CGImage, size: CGSize, radius: CGFloat, filterName: String) -> CGImage? {
+        guard let blurFilter = CIFilter(name: filterName) else { return nil }
+        blurFilter.setValue(CIImage(cgImage: crop).clampedToExtent(), forKey: kCIInputImageKey)
+        blurFilter.setValue(radius, forKey: kCIInputRadiusKey)
+        guard let output = blurFilter.outputImage else { return nil }
+        return sharedCIContext.createCGImage(output, from: CGRect(x: 0, y: 0, width: size.width, height: size.height))
     }
 
     private static func downscale(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace, quality: CGInterpolationQuality) -> CGImage? {
@@ -454,22 +459,30 @@ public final class FilterLayer: AnnotationLayer {
         let areaRects = rects
         let imageSize = CGSize(width: image.width, height: image.height)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let request = VNRecognizeTextRequest { request, error in
-                // nil on failure: the text found before is kept
-                let detected = FilterLayer.detectedTextRects(from: request, error: error, imageSize: imageSize, within: areaRects)
-                DispatchQueue.main.async {
-                    if let detected = detected { self.detectedTextRects = detected }
-                    completion()
-                }
-            }
-
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
-            try? handler.perform([request])
+            self?.recognizeText(in: image, imageSize: imageSize, within: areaRects, completion: completion)
         }
+    }
+
+    /// Runs text recognition on `image` (off the main thread), then applies the result and calls `completion` on main
+    private func recognizeText(in image: CGImage, imageSize: CGSize, within areaRects: [CGRect], completion: @escaping () -> Void) {
+        let request = VNRecognizeTextRequest { request, error in
+            let detected = FilterLayer.detectedTextRects(from: request, error: error, imageSize: imageSize, within: areaRects)
+            DispatchQueue.main.async {
+                self.applyDetectedText(detected)
+                completion()
+            }
+        }
+
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try? handler.perform([request])
+    }
+
+    /// Stores the recognized text rects; nil (recognition failed) keeps the text found before
+    func applyDetectedText(_ detected: [CGRect]?) {
+        if let detected = detected { detectedTextRects = detected }
     }
 
     /// The recognized text rects (image pixels) that touch `areas`; nil when recognition failed

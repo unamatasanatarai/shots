@@ -110,7 +110,7 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
 
     // MARK: - Body + Beak Outline
 
-    private enum Edge: Int {
+    enum Edge: Int {
         case top = 0, right, bottom, left
     }
 
@@ -191,15 +191,25 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
 
     /// The origin of a body of `newSize` whose `edge` stays where it was on `oldFrame`, with the beak base
     /// (at `baseCenter`) at the same fraction along that edge
-    private static func reanchoredOrigin(edge: Edge, baseCenter center: CGPoint, oldFrame: CGRect, newSize size: CGSize) -> CGPoint {
+    static func reanchoredOrigin(edge: Edge, baseCenter center: CGPoint, oldFrame: CGRect, newSize size: CGSize) -> CGPoint {
         switch edge {
         case .top, .bottom:
-            let t = (center.x - oldFrame.minX) / oldFrame.width
-            return CGPoint(x: center.x - t * size.width, y: edge == .bottom ? oldFrame.maxY - size.height : oldFrame.minY)
+            return horizontalEdgeOrigin(atBottom: edge == .bottom, baseCenter: center, oldFrame: oldFrame, newSize: size)
         case .left, .right:
-            let t = (center.y - oldFrame.minY) / oldFrame.height
-            return CGPoint(x: edge == .right ? oldFrame.maxX - size.width : oldFrame.minX, y: center.y - t * size.height)
+            return verticalEdgeOrigin(atRight: edge == .right, baseCenter: center, oldFrame: oldFrame, newSize: size)
         }
+    }
+
+    /// `reanchoredOrigin` for the top or bottom edge: x keeps the base's fraction along the edge
+    static func horizontalEdgeOrigin(atBottom: Bool, baseCenter center: CGPoint, oldFrame: CGRect, newSize size: CGSize) -> CGPoint {
+        let t = (center.x - oldFrame.minX) / oldFrame.width
+        return CGPoint(x: center.x - t * size.width, y: atBottom ? oldFrame.maxY - size.height : oldFrame.minY)
+    }
+
+    /// `reanchoredOrigin` for the left or right edge: y keeps the base's fraction along the edge
+    static func verticalEdgeOrigin(atRight: Bool, baseCenter center: CGPoint, oldFrame: CGRect, newSize size: CGSize) -> CGPoint {
+        let t = (center.y - oldFrame.minY) / oldFrame.height
+        return CGPoint(x: atRight ? oldFrame.maxX - size.width : oldFrame.minX, y: center.y - t * size.height)
     }
 
     /// One closed contour: rounded body with the beak spliced into the edge facing the tip,
@@ -292,13 +302,21 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
     public func contains(point: CGPoint) -> Bool {
         if bodyRect.contains(point) { return true }
         guard getBoundingBox().insetBy(dx: -4.0, dy: -4.0).contains(point) else { return false }
-        // A few points of tolerance so thin tails stay grabbable
-        let hitPath = _cachedHitPath ?? {
+        return outlineContains(point)
+    }
+
+    /// True inside the outline or within a few points of it, so thin tails stay grabbable
+    private func outlineContains(_ point: CGPoint) -> Bool {
+        pathForCallout().contains(point) || hitStrokePath.contains(point)
+    }
+
+    /// The outline stroked 8 points wide, cached
+    private var hitStrokePath: CGPath {
+        _cachedHitPath ?? {
             let p = pathForCallout().copy(strokingWithWidth: 8.0, lineCap: .round, lineJoin: .round, miterLimit: 10.0)
             _cachedHitPath = p
             return p
         }()
-        return pathForCallout().contains(point) || hitPath.contains(point)
     }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {

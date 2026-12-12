@@ -89,7 +89,7 @@ public final class DimensionLayer: AnnotationLayer {
     /// The first candidate that fits inside `bounds` after sliding along its side, else the one showing the
     /// most of the label; the first candidate as is without bounds
     static func besideRuler(_ order: [(CGRect, Bool)], within bounds: CGRect?) -> CGRect {
-        guard let bounds = bounds, !bounds.isEmpty else { return order[0].0 }
+        guard let bounds = usableBounds(bounds) else { return order[0].0 }
 
         // Slide along the side (x for above/below, y for left/right) to stay inside the image
         func slid(_ r: CGRect, alongX: Bool) -> CGRect {
@@ -103,8 +103,19 @@ public final class DimensionLayer: AnnotationLayer {
         }
         let candidates = order.map { slid($0.0, alongX: $0.1) }
         let epsilon: CGFloat = 0.01
-        if let fit = candidates.first(where: { bounds.insetBy(dx: -epsilon, dy: -epsilon).contains($0) }) { return fit }
         // Image too small for any side: the side showing the most of the label
+        return candidates.first(where: { bounds.insetBy(dx: -epsilon, dy: -epsilon).contains($0) })
+            ?? mostVisible(candidates, within: bounds)
+    }
+
+    /// `bounds` when there is one and it is not empty
+    static func usableBounds(_ bounds: CGRect?) -> CGRect? {
+        guard let bounds = bounds, !bounds.isEmpty else { return nil }
+        return bounds
+    }
+
+    /// The candidate with the largest area inside `bounds`, the first on a tie
+    static func mostVisible(_ candidates: [CGRect], within bounds: CGRect) -> CGRect {
         func visible(_ r: CGRect) -> CGFloat { let i = r.intersection(bounds); return i.isNull ? 0 : i.width * i.height }
         return candidates.max(by: { visible($0) < visible($1) }) ?? candidates[0]
     }
@@ -143,24 +154,9 @@ public final class DimensionLayer: AnnotationLayer {
     public func contains(point: CGPoint) -> Bool {
         guard getBoundingBox().contains(point) else { return false }
         if badge().rect.contains(point) { return true }
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        let lenSq = dx * dx + dy * dy
-        if lenSq < 0.001 {
-            let px = point.x - start.x
-            let py = point.y - start.y
-            return px * px + py * py <= 144.0
-        }
-        let t = max(0, min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lenSq))
-        let projX = aX_t(t)
-        let projY = aY_t(t)
-        let px = point.x - projX
-        let py = point.y - projY
-        return px * px + py * py <= 144.0
+        // Within 12 points of the line (of the start point when the ruler has no length)
+        return StrokeGeometry.segmentDistanceSq(from: point, start, end) <= 144.0
     }
-
-    private func aX_t(_ t: CGFloat) -> CGFloat { start.x + t * (end.x - start.x) }
-    private func aY_t(_ t: CGFloat) -> CGFloat { start.y + t * (end.y - start.y) }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
         nearestHandle([start, end], to: point, radius: radius)

@@ -93,6 +93,7 @@ enum LayerTests {
         runDimensionTests(testRunner: testRunner)
         runFilterGeometryTests(testRunner: testRunner)
         runFilterRenderingTests(testRunner: testRunner)
+        runHelperTests(testRunner: testRunner)
     }
 
     // MARK: - Colors, rectangles, ellipses
@@ -708,6 +709,310 @@ enum LayerTests {
             textOnly.applyFilter(to: wide, canvasBounds: wideCanvas, in: bitmap.context)
             let clone = textOnly.clone(withID: UUID()) as? FilterLayer
             try expect(clone?.cachedFilterCount(from: wide) == 1, "text area filtered, cache shared with clones")
+        }
+    }
+
+    // MARK: - Split helpers (threshold 4)
+
+    private static func runHelperTests(testRunner: (String, () throws -> Void) -> Void) {
+        testRunner("Layers - hex digit helpers strip # and pack nibbles") {
+            try expect(Array(FastColor.hexDigits("#ab")) == Array("ab".utf8), "# stripped")
+            try expect(Array(FastColor.hexDigits("ab")) == Array("ab".utf8), "no # kept whole")
+            try expect(FastColor.packedNibbles("1aF".utf8) == 0x1AF, "packed")
+            try expect(FastColor.packedNibbles("1G".utf8) == nil, "invalid digit")
+            try expect(FastColor.packedNibbles([UInt8]()) == 0, "nothing packs to zero")
+            try expect(FastColor.cacheKey(hex: "#FFFFFF", alpha: 1.0) == "#FFFFFF", "opaque key is the hex")
+            try expect(FastColor.cacheKey(hex: "#FFFFFF", alpha: 0.5) == "#FFFFFF_0.5", "alpha in the key")
+        }
+
+        testRunner("Layers - color caches reuse entries and empty past 256") {
+            let colors = FastColor()
+            let a = colors.cgColor(hex: "#102030")
+            try expect(colors.cgColor(hex: "#102030") === a, "cached CGColor reused")
+            let translucent = colors.cgColor(hex: "#102030", alpha: 0.5)
+            try expect(translucent !== a && translucent.alpha == 0.5, "alpha cached separately")
+            let ns = colors.nsColor(hex: "#102030", alpha: 0.25)
+            try expect(colors.nsColor(hex: "#102030", alpha: 0.25) === ns, "cached NSColor reused")
+            try expect(near(ns.alphaComponent, 0.25) && near(ns.redComponent, 16.0 / 255.0), "NSColor components")
+            for i in 0..<255 {
+                _ = colors.cgColor(hex: String(format: "#%06X", i))
+                _ = colors.nsColor(hex: String(format: "#%06X", i))
+            }
+            try expect(colors.cachedCGColorCount == 257 && colors.cachedNSColorCount == 256, "filled: \(colors.cachedCGColorCount), \(colors.cachedNSColorCount)")
+            _ = colors.cgColor(hex: "#ABCDEF")
+            try expect(colors.cachedCGColorCount == 1, "emptied past 256, then stored: \(colors.cachedCGColorCount)")
+            _ = colors.nsColor(hex: "#ABCDEF")
+            _ = colors.nsColor(hex: "#ABCDEE")
+            try expect(colors.cachedNSColorCount == 1, "NSColor cache emptied too: \(colors.cachedNSColorCount)")
+        }
+
+        testRunner("Layers - NSColor hex string") {
+            try expect(NSColor(srgbRed: 1, green: 0, blue: 0.5, alpha: 1).hexString == "#FF0080", "sRGB color")
+            try expect(NSColor(hex: "#3366CC").hexString == "#3366CC", "round trip")
+            let pattern = NSColor(patternImage: NSImage(size: NSSize(width: 2, height: 2)))
+            try expect(pattern.hexString == "#FF0000", "not convertible to sRGB: red fallback, got \(pattern.hexString)")
+        }
+
+        testRunner("Layers - nearest and first handle lookups") {
+            let handles = [CGPoint(x: 0, y: 0), CGPoint(x: 6, y: 0), CGPoint(x: 100, y: 0)]
+            try expect(nearestHandle(handles, to: CGPoint(x: 5, y: 0), radius: 8) == 1, "nearest of overlapping handles")
+            try expect(nearestHandle(handles, to: CGPoint(x: 3, y: 0), radius: 8) == 0, "a tie keeps the first")
+            try expect(nearestHandle(handles, to: CGPoint(x: 50, y: 0), radius: 8) == nil, "none within the radius")
+            try expect(nearestHandle([], to: .zero, radius: 8) == nil, "no handles")
+            try expect(nearestHandle([CGPoint(x: CGFloat.nan, y: 0), CGPoint(x: 2, y: 0)], to: .zero, radius: 8) == 1, "NaN handle skipped")
+            try expect(nearestHandle(handles, to: CGPoint(x: 108, y: 0), radius: 8) == 2, "exactly on the radius")
+            try expect(firstHandle(handles, near: CGPoint(x: 5, y: 0), radius: 8) == 0, "first within the radius, not the nearest")
+            try expect(firstHandle(handles, near: CGPoint(x: 50, y: 0), radius: 8) == nil, "none near")
+        }
+
+        testRunner("Layers - arrow bounds, handles and drawing helpers") {
+            try expect(ArrowLayer.isDegenerate(.null) && ArrowLayer.isDegenerate(.zero) && ArrowLayer.isDegenerate(.infinite), "degenerate bounds")
+            try expect(!ArrowLayer.isDegenerate(CGRect(x: 0, y: 0, width: 4, height: 4)), "real bounds")
+
+            let dot = ArrowLayer(start: CGPoint(x: 50, y: 50), end: CGPoint(x: 50, y: 50), strokeWidth: 4)
+            try expect(near(dot.computeBoundingBox(), CGRect(x: 34, y: 34, width: 32, height: 32)), "points box \(dot.computeBoundingBox())")
+
+            let arrow = ArrowLayer(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 10), strokeWidth: 4)
+            let box = arrow.computeBoundingBox()
+            try expect(box.contains(CGRect(x: -6, y: -6, width: 132, height: 32)), "curve box pads both ends \(box)")
+            try expect(arrow.getBoundingBox() == box, "cached box")
+
+            arrow.updateHandle(index: 1, to: CGPoint(x: 60, y: 40)) // bend
+            let rel = arrow.relativeControl
+            arrow.updateHandle(index: 2, to: CGPoint(x: 210, y: 10))
+            try expect(near(arrow.relativeControl.u, rel.u) && near(arrow.relativeControl.v, rel.v), "bend kept relative")
+            try expect(near(arrow.control, arrow.controlKeepingRelativeBend()), "control follows the chord")
+            try expect(near(arrow.bendHandle, CGPoint(x: 110, y: 70)), "bend scaled with the chord \(arrow.bendHandle)")
+            arrow.updateHandle(index: 0, to: CGPoint(x: 10, y: 110))
+            try expect(near(arrow.control, arrow.controlKeepingRelativeBend()), "start handle too")
+            let before = (arrow.start, arrow.control, arrow.end)
+            arrow.updateHandle(index: 3, to: CGPoint(x: 999, y: 999))
+            try expect(arrow.start == before.0 && arrow.control == before.1 && arrow.end == before.2, "unknown handle ignored")
+
+            let blank = Bitmap().digest
+            let short = Bitmap()
+            ArrowLayer(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 12, y: 12)).draw(in: short.context, scale: 1)
+            try expect(short.digest == blank, "a short arrow draws nothing")
+            let nan = ArrowLayer(start: CGPoint(x: 10, y: 10), control: CGPoint(x: CGFloat.nan, y: 0), end: CGPoint(x: 100, y: 10))
+            let nanBitmap = Bitmap()
+            nan.draw(in: nanBitmap.context, scale: 1)
+            try expect(nanBitmap.digest == blank, "a non-finite arrow draws nothing")
+            let drawn = Bitmap()
+            let red = ArrowLayer(start: CGPoint(x: 10, y: 45), end: CGPoint(x: 110, y: 45), color: "#FF0000", headType: .biDirectional)
+            red.draw(in: drawn.context, scale: 1)
+            let shaft = drawn.pixel(60, 45)
+            try expect(shaft.r > 200 && shaft.g < 80, "shaft painted red \(shaft)")
+            red.color = "#0000FF"
+            red.draw(in: drawn.context, scale: 1)
+            let recolored = drawn.pixel(60, 45)
+            try expect(recolored.b > 200 && recolored.r < 80, "color change repaints blue \(recolored)")
+        }
+
+        testRunner("Layers - callout re-anchoring per edge and outline hits") {
+            let old = CGRect(x: 100, y: 100, width: 100, height: 50)
+            let size = CGSize(width: 200, height: 80)
+            let center = CGPoint(x: 125, y: 150)
+            try expect(CalloutLayer.reanchoredOrigin(edge: .bottom, baseCenter: center, oldFrame: old, newSize: size) == CGPoint(x: 75, y: 70), "bottom")
+            try expect(CalloutLayer.reanchoredOrigin(edge: .top, baseCenter: CGPoint(x: 125, y: 100), oldFrame: old, newSize: size) == CGPoint(x: 75, y: 100), "top")
+            let side = CGPoint(x: 200, y: 110)
+            try expect(CalloutLayer.reanchoredOrigin(edge: .right, baseCenter: side, oldFrame: old, newSize: size) == CGPoint(x: 0, y: 94), "right")
+            try expect(CalloutLayer.reanchoredOrigin(edge: .left, baseCenter: CGPoint(x: 100, y: 110), oldFrame: old, newSize: size) == CGPoint(x: 100, y: 94), "left")
+            try expect(CalloutLayer.horizontalEdgeOrigin(atBottom: false, baseCenter: center, oldFrame: old, newSize: size).y == 100, "top keeps minY")
+            try expect(CalloutLayer.verticalEdgeOrigin(atRight: true, baseCenter: side, oldFrame: old, newSize: size).x == 0, "right keeps maxX")
+
+            let c = CalloutLayer(text: "Hello", origin: CGPoint(x: 100, y: 100), tailTip: CGPoint(x: 0, y: 0))
+            try expect(c.contains(point: CGPoint(x: c.bodyRect.midX, y: c.bodyRect.midY)), "body")
+            try expect(c.contains(point: CGPoint(x: 1, y: 1)), "tail tip")
+            try expect(!c.contains(point: CGPoint(x: 400, y: 400)), "far away")
+            try expect(!c.contains(point: CGPoint(x: c.bodyRect.maxX + 6, y: c.bodyRect.maxY + 30)), "outside the padded box")
+            try expect(c.contains(point: CGPoint(x: c.bodyRect.maxX + 3, y: c.bodyRect.midY)), "just outside the outline, within the stroke")
+            try expect(!c.contains(point: CGPoint(x: c.bodyRect.maxX + 7, y: c.bodyRect.midY)), "beyond the stroke tolerance")
+        }
+
+        testRunner("Layers - ruler side choice and segment hit test") {
+            try expect(DimensionLayer.usableBounds(nil) == nil, "no bounds")
+            try expect(DimensionLayer.usableBounds(CGRect(x: 0, y: 0, width: 0, height: 10)) == nil, "empty bounds")
+            try expect(DimensionLayer.usableBounds(CGRect(x: 0, y: 0, width: 5, height: 5)) == CGRect(x: 0, y: 0, width: 5, height: 5), "bounds kept")
+            let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+            let candidates = [CGRect(x: 90, y: 90, width: 20, height: 20), CGRect(x: -5, y: 0, width: 20, height: 20), CGRect(x: 300, y: 0, width: 20, height: 20)]
+            try expect(DimensionLayer.mostVisible(candidates, within: bounds) == candidates[1], "largest visible area")
+            try expect(DimensionLayer.mostVisible([candidates[2], CGRect(x: 400, y: 0, width: 5, height: 5)], within: bounds) == candidates[2], "nothing visible: the first")
+
+            let order = [(CGRect(x: 10, y: -30, width: 40, height: 20), true), (CGRect(x: 10, y: 30, width: 40, height: 20), true)]
+            try expect(DimensionLayer.besideRuler(order, within: nil) == order[0].0, "no bounds: first as is")
+            try expect(DimensionLayer.besideRuler(order, within: bounds) == order[1].0, "first that fits")
+            let tiny = CGRect(x: 0, y: 0, width: 30, height: 40)
+            let pick = DimensionLayer.besideRuler(order, within: tiny)
+            try expect(pick == CGRect(x: -10, y: 30, width: 40, height: 20), "too small: slid, the most visible \(pick)")
+
+            let ruler = DimensionLayer(start: CGPoint(x: 0, y: 0), end: CGPoint(x: 300, y: 0))
+            try expect(ruler.contains(point: CGPoint(x: 20, y: 10)), "within 12 of the line")
+            try expect(!ruler.contains(point: CGPoint(x: 20, y: 13)), "beyond 12 of the line")
+            try expect(ruler.contains(point: CGPoint(x: ruler.badgeRect.midX, y: ruler.badgeRect.midY)), "on the badge")
+            try expect(!ruler.contains(point: CGPoint(x: 900, y: 900)), "outside the bounds")
+
+            let dot = DimensionLayer(start: CGPoint(x: 100, y: 100), end: CGPoint(x: 100, y: 100))
+            var checked = 0
+            for angle in stride(from: 0.0, to: 2 * Double.pi, by: Double.pi / 4) {
+                let unit = CGPoint(x: cos(angle), y: sin(angle))
+                let nearP = CGPoint(x: 100 + unit.x * 11, y: 100 + unit.y * 11)
+                let farP = CGPoint(x: 100 + unit.x * 13, y: 100 + unit.y * 13)
+                guard !dot.badgeRect.contains(nearP), !dot.badgeRect.contains(farP) else { continue }
+                try expect(dot.contains(point: nearP), "zero-length ruler: near its point at \(angle)")
+                try expect(!dot.contains(point: farP), "zero-length ruler: far from its point at \(angle)")
+                checked += 1
+            }
+            try expect(checked > 0, "some direction is clear of the badge")
+        }
+
+        testRunner("Layers - filter selection, handles and moving index") {
+            let a = CGRect(x: 0, y: 0, width: 40, height: 40)
+            let b = CGRect(x: 100, y: 0, width: 40, height: 40)
+            let f = FilterLayer(rects: [a, b], filterMode: .gaussian)
+            try expect(f.selectedRect == nil && f.getHandlePointsForSelected().count == 16, "no selection: every handle")
+            f.selectedRectIndex = 5
+            try expect(f.selectedRect == nil && f.getHandlePointsForSelected().count == 16, "invalid selection: every handle")
+            try expect(f.movingRectIndex == nil, "invalid selection moves everything")
+            f.selectedRectIndex = 1
+            try expect(f.selectedRect == b, "selected rect")
+            try expect(f.getHandlePointsForSelected() == FilterLayer.handlePoints(of: b), "selected handles only")
+            try expect(f.getHandlePoints() == FilterLayer.handlePoints(of: a) + FilterLayer.handlePoints(of: b), "handles in rect order")
+            try expect(FilterLayer.handlePoints(of: a)[4] == CGPoint(x: 40, y: 40), "bottom-right handle")
+            f.selectedRectIndex = nil
+            try expect(f.movingRectIndex == 1, "no selection moves the last")
+            try expect(FilterLayer(rects: []).movingRectIndex == nil, "no rects")
+
+            try expect(f.hitTestHandle(point: CGPoint(x: 105, y: 3)) == 8, "first handle of the second rect")
+            try expect(f.hitTestHandle(point: CGPoint(x: 70, y: 20)) == nil, "between rects")
+            try expect(f.hitTestHandle(point: CGPoint(x: 500, y: 500)) == nil, "outside the bounds")
+
+            f.selectedRectIndex = -1
+            f.detectedTextRects = [CGRect(x: 5, y: 5, width: 10, height: 5)]
+            f.move(by: CGPoint(x: 1, y: 2))
+            try expect(f.rects == [a.offsetBy(dx: 1, dy: 2), b.offsetBy(dx: 1, dy: 2)], "everything moved")
+            try expect(f.detectedTextRects == [CGRect(x: 6, y: 7, width: 10, height: 5)], "all text moved")
+        }
+
+        testRunner("Layers - filter blur fallback and recognized text application") {
+            let crop = checkerImage(width: 64, height: 32)
+            let size = CGSize(width: 64, height: 32)
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            try expect(FilterLayer.coreImageBlurred(crop, size: size, radius: 4, filterName: "NoSuchFilter") == nil, "unknown filter")
+            let ci = FilterLayer.coreImageBlurred(crop, size: size, radius: 4, filterName: "CIGaussianBlur")
+            try expect(ci?.width == 64 && ci?.height == 32, "Core Image blur at full size")
+            let fallback = FilterLayer.blurred(crop, size: size, radius: 4, colorSpace: space, filterName: "NoSuchFilter")
+            try expect(fallback?.width == 8 && fallback?.height == 4, "downscaled fallback \(String(describing: fallback?.width))")
+            try expect(FilterLayer.blurred(crop, size: size, radius: 4, colorSpace: space)?.width == 64, "default filter")
+
+            let f = FilterLayer(rects: [CGRect(x: 0, y: 0, width: 50, height: 50)], isTextOnlyMode: true)
+            let found = [CGRect(x: 1, y: 2, width: 3, height: 4)]
+            f.applyDetectedText(found)
+            try expect(f.detectedTextRects == found, "recognized text stored")
+            f.applyDetectedText(nil)
+            try expect(f.detectedTextRects == found, "failure keeps the text found before")
+            f.applyDetectedText([])
+            try expect(f.detectedTextRects.isEmpty, "no text found")
+        }
+
+        testRunner("Layers - stroke paths, hover outlines and painting") {
+            var smoothed = SmoothedStrokePath()
+            try expect(StrokeGeometry.strokePath([], width: 4, smoothed: &smoothed).isEmpty, "no points")
+            let dotPath = StrokeGeometry.strokePath([CGPoint(x: 10, y: 10)], width: 4, smoothed: &smoothed)
+            try expect(near(dotPath.boundingBoxOfPath, CGRect(x: 8, y: 8, width: 4, height: 4)), "one point: dot")
+            let line = StrokeGeometry.strokePath([CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0)], width: 4, smoothed: &smoothed)
+            try expect(near(line.boundingBoxOfPath, CGRect(x: 0, y: 0, width: 10, height: 0)), "two points: a line")
+
+            try expect(StrokeGeometry.hoverOutline([], width: 4, stroke: { CGMutablePath() }) == nil, "no hover outline")
+            let dotHover = StrokeGeometry.hoverOutline([CGPoint(x: 10, y: 10)], width: 6, stroke: { CGMutablePath() })
+            try expect(dotHover.map { near($0.boundingBoxOfPath, CGRect(x: 7, y: 7, width: 6, height: 6)) } == true, "dot hover")
+            let lineHover = StrokeGeometry.hoverOutline([.zero, CGPoint(x: 10, y: 0)], width: 6, stroke: { line })
+            try expect(lineHover.map { near($0.boundingBoxOfPath, CGRect(x: -3, y: -3, width: 16, height: 6), 0.01) } == true, "stroked hover")
+
+            let pen = PenLayer(points: [CGPoint(x: 30, y: 30)], color: "#0000FF", strokeWidth: 10)
+            let penHover = pen.hoverOutlinePath()
+            try expect(penHover != nil && penHover === pen.hoverOutlinePath(), "pen hover cached")
+            try expect(PenLayer().hoverOutlinePath() == nil, "empty pen: no hover")
+            try expect(pen.pathForStroke() === pen.pathForStroke(), "pen path cached")
+            let penDot = Bitmap()
+            pen.draw(in: penDot.context, scale: 1)
+            let dotPixel = penDot.pixel(30, 30)
+            try expect(dotPixel.b > 200 && dotPixel.r < 80, "pen dot painted \(dotPixel)")
+            let blank = Bitmap().digest
+            let empty = Bitmap()
+            PenLayer().draw(in: empty.context, scale: 1)
+            try expect(empty.digest == blank, "empty pen draws nothing")
+            let penLine = Bitmap()
+            let stroke = PenLayer(points: [CGPoint(x: 10, y: 40), CGPoint(x: 60, y: 40), CGPoint(x: 100, y: 40)], color: "#00FF00", strokeWidth: 6)
+            stroke.draw(in: penLine.context, scale: 1)
+            let linePixel = penLine.pixel(50, 40)
+            try expect(linePixel.g > 200 && linePixel.r < 80, "pen line painted \(linePixel)")
+            stroke.color = "#FF0000"
+            stroke.draw(in: penLine.context, scale: 1)
+            try expect(penLine.pixel(50, 40).r > 200, "recolored pen")
+
+            let hl = HighlighterLayer(points: [CGPoint(x: 10, y: 10)], strokeWidth: 20)
+            try expect(HighlighterLayer().hoverOutlinePath() == nil && HighlighterLayer().pathForStroke().isEmpty, "empty highlighter")
+            let hlHover = hl.hoverOutlinePath()
+            try expect(hlHover != nil && hlHover === hl.hoverOutlinePath(), "highlighter hover cached")
+            hl.appendPoint(CGPoint(x: 50, y: 10)) // no cached bounds yet: nothing to extend
+            let box = hl.getBoundingBox()
+            try expect(near(box, CGRect(x: -4, y: -4, width: 68, height: 28)), "bounds \(box)")
+            hl.appendPoint(CGPoint(x: 50, y: 80))
+            try expect(near(hl.getBoundingBox(), CGRect(x: -4, y: -4, width: 68, height: 98)), "bounds extended \(hl.getBoundingBox())")
+            try expect(hl.points.count == 3 && hl.hoverOutlinePath().map { $0.boundingBoxOfPath.maxY > 80 } == true, "hover rebuilt with the new point")
+        }
+
+        testRunner("Layers - ellipse hit helpers, handles and line dashes") {
+            let r = CGRect(x: 0, y: 0, width: 100, height: 60)
+            try expect(EllipseLayer.hasArea(r) && !EllipseLayer.hasArea(CGRect(x: 0, y: 0, width: 0, height: 5)), "area")
+            try expect(!EllipseLayer.ellipseContains(.zero, in: CGRect(x: 0, y: 0, width: 10, height: 0), filled: true, catchment: 10), "flat ellipse")
+            try expect(EllipseLayer.ellipseContains(CGPoint(x: 50, y: 30), in: r, filled: true, catchment: 10), "filled center")
+            try expect(!EllipseLayer.ellipseContains(CGPoint(x: 50, y: 30), in: r, filled: false, catchment: 10), "outline center")
+            try expect(EllipseLayer.ellipseContains(CGPoint(x: 0, y: 30), in: r, filled: false, catchment: 10), "outline edge")
+            let e = EllipseLayer(rect: r, fillStyle: .solid)
+            try expect(e.contains(point: CGPoint(x: 50, y: 30)), "filled layer: center")
+            try expect(!e.contains(point: CGPoint(x: 300, y: 300)), "outside")
+
+            let ellipse = EllipseLayer(rect: r)
+            try expect(ellipse.hitTestHandle(point: CGPoint(x: 52, y: 2)) == 0, "top handle")
+            try expect(ellipse.hitTestHandle(point: CGPoint(x: 98, y: 31)) == 1, "right handle")
+            try expect(ellipse.hitTestHandle(point: CGPoint(x: 50, y: 30)) == nil, "center")
+            try expect(ellipse.hitTestHandle(point: CGPoint(x: 500, y: 30)) == nil, "outside the bounds")
+            let rect = RectangleLayer(rect: r)
+            try expect(rect.hitTestHandle(point: CGPoint(x: 99, y: 59)) == 4, "rectangle corner handle")
+            try expect(rect.hitTestHandle(point: CGPoint(x: 50, y: 30)) == nil, "rectangle center")
+
+            try expect(LineLayer.dashLengths(.solid, width: 4) == [], "solid")
+            try expect(LineLayer.dashLengths(.dashed, width: 4) == [12, 8], "dashed")
+            try expect(LineLayer.dashLengths(.dotted, width: 4) == [1, 8], "dotted")
+            func ink(_ style: LineStyle) -> Int {
+                let bitmap = Bitmap()
+                LineLayer(start: CGPoint(x: 5, y: 45), end: CGPoint(x: 115, y: 45), color: "#000000", strokeWidth: 4, lineStyle: style).draw(in: bitmap.context, scale: 1)
+                return (0..<120).filter { bitmap.pixel($0, 45).r < 128 }.count
+            }
+            let solid = ink(.solid), dashed = ink(.dashed), dotted = ink(.dotted)
+            try expect(solid > dashed && dashed > dotted && dotted > 0, "solid \(solid) > dashed \(dashed) > dotted \(dotted)")
+        }
+
+        testRunner("Layers - text draws only when visible, shown and not empty") {
+            let t = TextLayer(text: "Hi", center: CGPoint(x: 60, y: 45), color: "#000000")
+            try expect(t.isDrawable, "drawable")
+            t.isTextHidden = true
+            try expect(!t.isDrawable, "hidden while editing")
+            t.isTextHidden = false
+            t.isVisible = false
+            try expect(!t.isDrawable, "invisible")
+            t.isVisible = true
+            try expect(!TextLayer(text: "", center: .zero).isDrawable, "empty")
+
+            let blank = Bitmap().digest
+            let drawn = Bitmap()
+            t.draw(in: drawn.context, scale: 1)
+            try expect(drawn.digest != blank, "text drawn")
+            t.isTextHidden = true
+            let hidden = Bitmap()
+            t.draw(in: hidden.context, scale: 1)
+            try expect(hidden.digest == blank, "hidden text not drawn")
         }
     }
 }

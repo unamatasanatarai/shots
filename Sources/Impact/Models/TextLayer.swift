@@ -105,8 +105,13 @@ public final class TextLayer: AnnotationLayer, TextEditableLayer {
 
     public func updateHandle(index: Int, to point: CGPoint) {}
 
+    /// Visible, not hidden for editing, and with text to draw
+    var isDrawable: Bool {
+        isVisible && !isTextHidden && !text.isEmpty
+    }
+
     public func draw(in context: CGContext, scale: CGFloat) {
-        guard isVisible, !isTextHidden, !text.isEmpty else { return }
+        guard isDrawable else { return }
         context.saveGState()
 
         // Default drop shadow matching Impact visual styling

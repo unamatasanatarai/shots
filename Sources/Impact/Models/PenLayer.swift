@@ -105,6 +105,52 @@ enum StrokeGeometry {
         }
         return false
     }
+
+    /// The square around the dot drawn for a one-point stroke `width` wide
+    static func dotRect(_ p: CGPoint, width: CGFloat) -> CGRect {
+        CGRect(x: p.x - width / 2.0, y: p.y - width / 2.0, width: width, height: width)
+    }
+
+    /// The path of a stroke: empty without points, a dot for one point, else the smoothed curve
+    static func strokePath(_ points: [CGPoint], width: CGFloat, smoothed: inout SmoothedStrokePath) -> CGPath {
+        switch points.count {
+        case 0:
+            return CGMutablePath()
+        case 1:
+            let path = CGMutablePath()
+            path.addEllipse(in: dotRect(points[0], width: width))
+            return path
+        default:
+            return smoothed.path(through: points)
+        }
+    }
+
+    /// The outline a hover highlight strokes: nil without points, the dot for one point, else `stroke()` widened
+    static func hoverOutline(_ points: [CGPoint], width: CGFloat, stroke: () -> CGPath) -> CGPath? {
+        switch points.count {
+        case 0:
+            return nil
+        case 1:
+            return CGPath(ellipseIn: dotRect(points[0], width: width), transform: nil)
+        default:
+            return stroke().copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 10)
+        }
+    }
+
+    /// Paints a stroke of two or more points with round caps, or fills the dot of a one-point stroke
+    static func paint(_ points: [CGPoint], width: CGFloat, color: CGColor, in context: CGContext, path: () -> CGPath) {
+        if points.count == 1 {
+            context.setFillColor(color)
+            context.fillEllipse(in: dotRect(points[0], width: width))
+            return
+        }
+        context.setStrokeColor(color)
+        context.setLineWidth(width)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.addPath(path())
+        context.strokePath()
+    }
 }
 
 // MARK: - Pen Layer (Freehand)
@@ -144,35 +190,16 @@ public final class PenLayer: AnnotationLayer {
 
     public func pathForStroke() -> CGPath {
         if let cached = _cachedPath { return cached }
-        let path = CGMutablePath()
-        guard !points.isEmpty else {
-            _cachedPath = path
-            return path
-        }
-        if points.count == 1 {
-            let p = points[0]
-            path.addEllipse(in: CGRect(x: p.x - strokeWidth / 2.0, y: p.y - strokeWidth / 2.0, width: strokeWidth, height: strokeWidth))
-            _cachedPath = path
-            return path
-        }
-        let stroke = smoothedPath.path(through: points)
-        _cachedPath = stroke
-        return stroke
+        let path = StrokeGeometry.strokePath(points, width: strokeWidth, smoothed: &smoothedPath)
+        _cachedPath = path
+        return path
     }
 
     public func hoverOutlinePath() -> CGPath? {
         if let cached = _cachedHoverPath { return cached }
-        guard !points.isEmpty else { return nil }
-        if points.count == 1 {
-            let p = points[0]
-            let path = CGPath(ellipseIn: CGRect(x: p.x - strokeWidth / 2.0, y: p.y - strokeWidth / 2.0, width: strokeWidth, height: strokeWidth), transform: nil)
-            _cachedHoverPath = path
-            return path
-        }
-        let strokePath = pathForStroke()
-        let stroked = strokePath.copy(strokingWithWidth: strokeWidth, lineCap: .round, lineJoin: .round, miterLimit: 10)
-        _cachedHoverPath = stroked
-        return stroked
+        let path = StrokeGeometry.hoverOutline(points, width: strokeWidth, stroke: pathForStroke)
+        _cachedHoverPath = path
+        return path
     }
 
     public init(
@@ -253,30 +280,18 @@ public final class PenLayer: AnnotationLayer {
         // Subtle natural shadow for depth and crispness
         context.setShadow(offset: CGSize(width: 0, height: -1.0), blur: 2.5, color: NSColor.black.withAlphaComponent(0.25).cgColor)
 
-        let strokeColor = _cachedStrokeColor ?? {
+        StrokeGeometry.paint(points, width: strokeWidth, color: resolvedStrokeColor, in: context, path: pathForStroke)
+
+        context.restoreGState()
+    }
+
+    /// The stroke color, cached per color
+    private var resolvedStrokeColor: CGColor {
+        _cachedStrokeColor ?? {
             let c = FastColor.shared.cgColor(hex: color)
             _cachedStrokeColor = c
             return c
         }()
-
-        if points.count == 1 {
-            let p = points[0]
-            context.setFillColor(strokeColor)
-            context.fillEllipse(in: CGRect(x: p.x - strokeWidth / 2.0, y: p.y - strokeWidth / 2.0, width: strokeWidth, height: strokeWidth))
-            context.restoreGState()
-            return
-        }
-
-        context.setStrokeColor(strokeColor)
-        context.setLineWidth(strokeWidth)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-
-        let path = pathForStroke()
-        context.addPath(path)
-        context.strokePath()
-
-        context.restoreGState()
     }
 
     public func clone(withID newID: UUID) -> AnnotationLayer {
@@ -331,35 +346,16 @@ public final class HighlighterLayer: AnnotationLayer {
 
     public func pathForStroke() -> CGPath {
         if let cached = _cachedPath { return cached }
-        let path = CGMutablePath()
-        guard !points.isEmpty else {
-            _cachedPath = path
-            return path
-        }
-        if points.count == 1 {
-            let p = points[0]
-            path.addEllipse(in: CGRect(x: p.x - strokeWidth / 2.0, y: p.y - strokeWidth / 2.0, width: strokeWidth, height: strokeWidth))
-            _cachedPath = path
-            return path
-        }
-        let stroke = smoothedPath.path(through: points)
-        _cachedPath = stroke
-        return stroke
+        let path = StrokeGeometry.strokePath(points, width: strokeWidth, smoothed: &smoothedPath)
+        _cachedPath = path
+        return path
     }
 
     public func hoverOutlinePath() -> CGPath? {
         if let cached = _cachedHoverPath { return cached }
-        guard !points.isEmpty else { return nil }
-        if points.count == 1 {
-            let p = points[0]
-            let path = CGPath(ellipseIn: CGRect(x: p.x - strokeWidth / 2.0, y: p.y - strokeWidth / 2.0, width: strokeWidth, height: strokeWidth), transform: nil)
-            _cachedHoverPath = path
-            return path
-        }
-        let strokePath = pathForStroke()
-        let stroked = strokePath.copy(strokingWithWidth: strokeWidth, lineCap: .round, lineJoin: .round, miterLimit: 10)
-        _cachedHoverPath = stroked
-        return stroked
+        let path = StrokeGeometry.hoverOutline(points, width: strokeWidth, stroke: pathForStroke)
+        _cachedHoverPath = path
+        return path
     }
 
     public init(
@@ -441,22 +437,7 @@ public final class HighlighterLayer: AnnotationLayer {
         // White would vanish when multiplied: it is painted normally (and more opaque)
         context.setBlendMode(isWhite ? .normal : .multiply)
 
-        if points.count == 1 {
-            let p = points[0]
-            context.setFillColor(strokeColor)
-            context.fillEllipse(in: CGRect(x: p.x - strokeWidth / 2.0, y: p.y - strokeWidth / 2.0, width: strokeWidth, height: strokeWidth))
-            context.restoreGState()
-            return
-        }
-
-        context.setStrokeColor(strokeColor)
-        context.setLineWidth(strokeWidth)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-
-        let path = pathForStroke()
-        context.addPath(path)
-        context.strokePath()
+        StrokeGeometry.paint(points, width: strokeWidth, color: strokeColor, in: context, path: pathForStroke)
 
         context.restoreGState()
     }
