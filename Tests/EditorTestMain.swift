@@ -27,6 +27,12 @@ struct EditorTestMain {
         print("\n--- Image Annotation Engine Tests (test-image.jpg) ---")
         EditorTests.run(testRunner: runTest)
 
+        print("\n--- Focused Unit Suites ---")
+        CanvasTests.run(testRunner: runTest)
+        WindowTests.run(testRunner: runTest)
+        LayerTests.run(testRunner: runTest)
+        DocumentTests.run(testRunner: runTest)
+
         let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
 
         print("\n--------------------------------------------------")

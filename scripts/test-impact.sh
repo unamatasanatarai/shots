@@ -37,6 +37,7 @@ impact_tests=(
     "Tests/AppTests/EditorTests.swift"
     "Tests/EditorTestMain.swift"
 )
+while IFS= read -r file; do impact_tests+=("$file"); done < <(find Tests/Impact -type f -name "*.swift" | sort)
 
 printf '%s\n' "Compiling Impact test suite..."
 swiftc -sdk "$sdk_path" \

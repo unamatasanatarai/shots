@@ -44,10 +44,12 @@ shots_tests=(
     "Tests/AppTests/StressTests.swift"
     "Tests/AppTests/TestMain.swift"
 )
+while IFS= read -r file; do shots_tests+=("$file"); done < <(find Tests/Shots -type f -name "*.swift" | sort)
 impact_tests=(
     "Tests/AppTests/EditorTests.swift"
     "Tests/EditorTestMain.swift"
 )
+while IFS= read -r file; do impact_tests+=("$file"); done < <(find Tests/Impact -type f -name "*.swift" | sort)
 
 # -Onone: optimised builds inline and merge code, which makes per-function coverage unreliable.
 compile() {

@@ -33,6 +33,12 @@ struct TestMain {
         print("\n--- [2] Comprehensive Stress Test Suite ---")
         StressTests.run(testRunner: runTest)
 
+        print("\n--- [3] Focused Unit Suites ---")
+        RegionSelectionTests.run(testRunner: runTest)
+        PreferencesTests.run(testRunner: runTest)
+        CaptureTests.run(testRunner: runTest)
+        ServicesTests.run(testRunner: runTest)
+
         let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
 
         print("\n--------------------------------------------------")
