@@ -71,16 +71,32 @@ public final class CaptureService {
     }
 
     /// Captures the entire active display (where the mouse cursor is located).
-    public func captureActiveFullscreen() -> (image: CGImage?, screen: NSScreen, displayID: CGDirectDisplayID)? {
-        guard let screen = activeScreen() else {
-            let mainDisplayID = CGMainDisplayID()
-            let image = CGDisplayCreateImage(mainDisplayID)
-            return (image, NSScreen.main ?? NSScreen(), mainDisplayID)
-        }
+    public func captureActiveFullscreen() -> DisplayShot? {
+        captureActiveFullscreen(screen: activeScreen(), capture: { CGDisplayCreateImage($0) })
+    }
 
-        let targetDisplayID = displayID(for: screen) ?? CGMainDisplayID()
-        let image = CGDisplayCreateImage(targetDisplayID) ?? CGDisplayCreateImage(CGMainDisplayID())
-        return (image, screen, targetDisplayID)
+    public typealias DisplayShot = (image: CGImage?, screen: NSScreen, displayID: CGDirectDisplayID)
+
+    /// Same as above for a given active screen, with the display grabber injected
+    func captureActiveFullscreen(screen: NSScreen?, capture: (CGDirectDisplayID) -> CGImage?) -> DisplayShot? {
+        guard let screen = screen else {
+            return Self.mainDisplayShot(main: NSScreen.main, capture: capture)
+        }
+        return Self.displayShot(of: screen, displayID: displayID(for: screen), capture: capture)
+    }
+
+    /// The main display, shown on the main screen (a blank screen object without screens)
+    static func mainDisplayShot(main: NSScreen?, capture: (CGDirectDisplayID) -> CGImage?) -> DisplayShot {
+        let mainDisplayID = CGMainDisplayID()
+        return (capture(mainDisplayID), main ?? NSScreen(), mainDisplayID)
+    }
+
+    /// The screen's display (the main display when it has no ID); the main display's image when that capture fails
+    static func displayShot(
+        of screen: NSScreen, displayID: CGDirectDisplayID?, capture: (CGDirectDisplayID) -> CGImage?
+    ) -> DisplayShot {
+        let targetDisplayID = displayID ?? CGMainDisplayID()
+        return (capture(targetDisplayID) ?? capture(CGMainDisplayID()), screen, targetDisplayID)
     }
 
     // MARK: - Region Capture
@@ -320,12 +336,17 @@ public final class CaptureService {
             return baseImage
         }
 
-        let cursorPixelRect = Self.cursorPixelRect(
+        return Self.drawCursor(effectiveCursor, at: mouseLocation, in: targetLogicalRect, over: baseImage)
+    }
+
+    /// Draws the cursor where the mouse is within the captured rectangle (the base image when drawing fails)
+    static func drawCursor(_ cursor: NSCursor, at mouseLocation: NSPoint, in targetLogicalRect: NSRect, over baseImage: CGImage) -> CGImage {
+        let pixelRect = cursorPixelRect(
             mouseLocation: mouseLocation, targetLogicalRect: targetLogicalRect,
             pixelSize: CGSize(width: baseImage.width, height: baseImage.height),
-            cursorSize: effectiveCursor.image.size, hotSpot: effectiveCursor.hotSpot
+            cursorSize: cursor.image.size, hotSpot: cursor.hotSpot
         )
-        return Self.draw(effectiveCursor.image, in: cursorPixelRect, over: baseImage) ?? baseImage
+        return draw(cursor.image, in: pixelRect, over: baseImage) ?? baseImage
     }
 
     /// The cursor to draw: an (almost) image-less cursor is replaced by the arrow; nil when nothing can be drawn

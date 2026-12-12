@@ -20,6 +20,24 @@ public struct LastCaptureRecord: Equatable {
                 return screenFrame
             }
         }
+
+        /// The selection of a region, scrolling or OCR record; nil for fullscreen and window records
+        var areaSelection: AreaSelection? {
+            switch self {
+            case .region(let rect, let screenFrame, let displayID), .scrolling(let rect, let screenFrame, let displayID),
+                 .ocr(let rect, let screenFrame, let displayID):
+                return AreaSelection(rect: rect, screenFrame: screenFrame, displayID: displayID)
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// A selected rect (view coordinates of its screen) on a display
+    struct AreaSelection: Equatable {
+        let rect: NSRect
+        let screenFrame: NSRect
+        let displayID: CGDirectDisplayID
     }
 
     public let mode: Mode
@@ -50,26 +68,92 @@ public final class CaptureManager {
         }
     }
 
-    private init() {}
+    /// A captured display image and the screen it shows
+    typealias ScreenShot = (image: CGImage, screen: NSScreen)
+
+    /// The system calls behind the capture triggers: permissions, settings, screens, the countdown,
+    /// the selection overlay, screen grabs, cursor compositing, autoscroll and recognition
+    struct Environment {
+        var ensurePermissions: (String) -> Bool
+        var captureDelaySeconds: () -> Int
+        var includeCursor: () -> Bool
+        var screens: () -> [NSScreen]
+        var activeScreen: () -> NSScreen?
+        var countdown: (Int, NSScreen?, @escaping () -> Void) -> Void
+        var startSelection: (CaptureOverlayMode, Int, @escaping (CGImage?) -> Void) -> Void
+        var startRuler: (((String?) -> Void)?) -> Void
+        var startColorPicker: (((String?) -> Void)?) -> Void
+        var startAutoscroll: (((CGImage?) -> Void)?) -> Void
+        var repeatAutoscroll: (SelectedRegionInfo) -> Void
+        var recognize: (CGImage, @escaping (Result<RecognitionItem?, Error>) -> Void) -> Void
+        var publishRecognized: (RecognitionItem) -> Void
+        var displayID: (NSScreen) -> CGDirectDisplayID?
+        var captureDisplay: (CGDirectDisplayID) -> CGImage?
+        var captureActiveFullscreen: () -> (image: CGImage?, screen: NSScreen, displayID: CGDirectDisplayID)?
+        var captureRegion: (CGDirectDisplayID, NSRect, NSSize) -> CGImage?
+        var captureWindow: (CGWindowID) -> CGImage?
+        var captureWindowWithCursor: (CGWindowID, Bool) -> CGImage?
+        var compositeCursor: (CGImage, NSScreen, NSRect?) -> CGImage?
+
+        static let live = Environment(
+            ensurePermissions: { PermissionsManager.shared.ensurePermissions(for: $0) },
+            captureDelaySeconds: { AppSettings.shared.captureDelaySeconds },
+            includeCursor: { AppSettings.shared.includeCursor },
+            screens: { NSScreen.screens },
+            activeScreen: { CaptureService.shared.activeScreen() },
+            countdown: { CountdownHUDController.shared.startCountdown(seconds: $0, screen: $1, onComplete: $2) },
+            startSelection: { RegionSelectionCoordinator.shared.startSelection(mode: $0, delaySeconds: $1, completion: $2) },
+            startRuler: { RegionSelectionCoordinator.shared.startRuler(completion: $0) },
+            startColorPicker: { RegionSelectionCoordinator.shared.startColorPicker(completion: $0) },
+            startAutoscroll: { AutoscrollCaptureCoordinator.shared.startAutoscrollCapture(completion: $0) },
+            repeatAutoscroll: { AutoscrollCaptureCoordinator.shared.repeatAutoscrollCapture(region: $0) },
+            recognize: { RecognitionService.shared.recognizeUnifiedAsync(in: $0, completion: $1) },
+            publishRecognized: { recognized in
+                RecognitionService.shared.copyPayloadToPasteboard(recognized)
+                OCRNotificationController.shared.show(snippet: recognized.payload)
+            },
+            displayID: { CaptureService.shared.displayID(for: $0) },
+            captureDisplay: { CGDisplayCreateImage($0) },
+            captureActiveFullscreen: { CaptureService.shared.captureActiveFullscreen() },
+            captureRegion: { CaptureService.shared.captureRegion(displayID: $0, selRect: $1, in: $2) },
+            captureWindow: { CaptureService.shared.captureWindow($0) },
+            captureWindowWithCursor: { CaptureService.shared.captureWindowWithCursor($0, includeCursor: $1) },
+            compositeCursor: { CaptureService.shared.compositeCursor(on: $0, screen: $1, cropRect: $2) }
+        )
+    }
+
+    private let environment: Environment
+
+    /// Test hook: receives captured images instead of the encode/save/open/copy pipeline
+    var imageSink: ((CGImage) -> Void)?
+
+    init(environment: Environment = .live) {
+        self.environment = environment
+    }
 
     // MARK: - Capture Triggers
 
     public func startRegionCapture(delay: Int? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Area Screenshot") else { return }
-        let delaySeconds = delay ?? AppSettings.shared.captureDelaySeconds
+        guard environment.ensurePermissions("Area Screenshot") else { return }
+        let delaySeconds = delay ?? environment.captureDelaySeconds()
         executeRegionCapture(delaySeconds: delaySeconds)
     }
 
     private func executeRegionCapture(delaySeconds: Int = 0) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Area Screenshot") else { return }
-        RegionSelectionCoordinator.shared.startSelection(mode: .area, delaySeconds: delaySeconds) { [weak self] capturedImage in
-            guard let image = capturedImage else { return }
-            self?.processCapturedImage(image)
+        guard environment.ensurePermissions("Area Screenshot") else { return }
+        environment.startSelection(.area, delaySeconds) { [weak self] capturedImage in
+            self?.deliverSelected(capturedImage)
         }
     }
 
+    /// Hands a selected image (nil when the selection was cancelled) to the pipeline
+    private func deliverSelected(_ capturedImage: CGImage?) {
+        guard let image = capturedImage else { return }
+        deliver(image)
+    }
+
     public func startOCRRecognition(delay: Int? = nil, completion: ((RecognitionItem?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "OCR Recognition") else {
+        guard environment.ensurePermissions("OCR Recognition") else {
             completion?(nil)
             return
         }
@@ -86,31 +170,31 @@ public final class CaptureManager {
     }
 
     private func executeOCRRecognition(completion: ((RecognitionItem?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "OCR Recognition") else {
+        guard environment.ensurePermissions("OCR Recognition") else {
             completion?(nil)
             return
         }
-        RegionSelectionCoordinator.shared.startSelection(mode: .ocr) { capturedImage in
-            guard let image = capturedImage else {
-                completion?(nil)
-                return
-            }
-            Self.recognize(image, label: "OCR Recognition", completion: completion)
+        environment.startSelection(.ocr, 0) { [weak self] capturedImage in
+            self?.recognizeSelected(capturedImage, completion: completion)
         }
+    }
+
+    /// Recognizes a selected OCR image; a cancelled selection completes with nil
+    private func recognizeSelected(_ capturedImage: CGImage?, completion: ((RecognitionItem?) -> Void)?) {
+        guard let image = capturedImage else {
+            completion?(nil)
+            return
+        }
+        recognize(image, label: "OCR Recognition", completion: completion)
     }
 
     /// Runs unified recognition on a captured image as a new OCR generation
-    private static func recognize(_ image: CGImage, label: String, completion: ((RecognitionItem?) -> Void)?) {
-        let generation = nextOCRGeneration()
-        RecognitionService.shared.recognizeUnifiedAsync(in: image) { result in
-            handleRecognitionResult(result, generation: generation, label: label, publish: publishRecognized, completion: completion)
+    private func recognize(_ image: CGImage, label: String, completion: ((RecognitionItem?) -> Void)?) {
+        let generation = Self.nextOCRGeneration()
+        let publish = environment.publishRecognized
+        environment.recognize(image) { result in
+            Self.handleRecognitionResult(result, generation: generation, label: label, publish: publish, completion: completion)
         }
-    }
-
-    /// Copies a recognized payload to the clipboard and shows the OCR notification
-    private static func publishRecognized(_ recognized: RecognitionItem) {
-        RecognitionService.shared.copyPayloadToPasteboard(recognized)
-        OCRNotificationController.shared.show(snippet: recognized.payload)
     }
 
     /// Delivers a finished recognition: a found item is published only when its generation is still the newest
@@ -120,11 +204,7 @@ public final class CaptureManager {
     ) {
         switch result {
         case .success(let item):
-            // A slower, older recognition must not overwrite the clipboard after a newer one
-            if let recognized = item, generation == ocrGeneration {
-                publish(recognized)
-                NSLog("%@ succeeded (%@): %@", label, recognized.type.rawValue, recognized.payload)
-            }
+            publishIfNewest(item, generation: generation, label: label, publish: publish)
             completion?(item)
         case .failure(let err):
             NSLog("%@ error: %@", label, err.localizedDescription)
@@ -132,10 +212,19 @@ public final class CaptureManager {
         }
     }
 
+    /// A slower, older recognition must not overwrite the clipboard after a newer one
+    private static func publishIfNewest(
+        _ item: RecognitionItem?, generation: Int, label: String, publish: (RecognitionItem) -> Void
+    ) {
+        guard let recognized = item, generation == ocrGeneration else { return }
+        publish(recognized)
+        NSLog("%@ succeeded (%@): %@", label, recognized.type.rawValue, recognized.payload)
+    }
+
     // MARK: - Screen Ruler & Color Picker
 
     public func startRuler(delay: Int? = nil, completion: ((String?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Screen Ruler") else {
+        guard environment.ensurePermissions("Screen Ruler") else {
             completion?(nil)
             return
         }
@@ -143,15 +232,15 @@ public final class CaptureManager {
     }
 
     private func executeRuler(completion: ((String?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Screen Ruler") else {
+        guard environment.ensurePermissions("Screen Ruler") else {
             completion?(nil)
             return
         }
-        RegionSelectionCoordinator.shared.startRuler(completion: completion)
+        environment.startRuler(completion)
     }
 
     public func startColorPicker(delay: Int? = nil, completion: ((String?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Color Picker") else {
+        guard environment.ensurePermissions("Color Picker") else {
             completion?(nil)
             return
         }
@@ -159,17 +248,17 @@ public final class CaptureManager {
     }
 
     private func executeColorPicker(completion: ((String?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Color Picker") else {
+        guard environment.ensurePermissions("Color Picker") else {
             completion?(nil)
             return
         }
-        RegionSelectionCoordinator.shared.startColorPicker(completion: completion)
+        environment.startColorPicker(completion)
     }
 
     // MARK: - Scrolling Capture
 
     public func startScrollingCapture(delay: Int? = nil, completion: ((CGImage?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Scrolling Capture") else {
+        guard environment.ensurePermissions("Scrolling Capture") else {
             completion?(nil)
             return
         }
@@ -177,11 +266,11 @@ public final class CaptureManager {
     }
 
     private func executeScrollingCapture(completion: ((CGImage?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Scrolling Capture") else {
+        guard environment.ensurePermissions("Scrolling Capture") else {
             completion?(nil)
             return
         }
-        AutoscrollCaptureCoordinator.shared.startAutoscrollCapture(completion: completion)
+        environment.startAutoscroll(completion)
     }
 
     @discardableResult
@@ -190,26 +279,27 @@ public final class CaptureManager {
             return nil
         }
         if dispatch {
-            processCapturedImage(stitched)
+            deliver(stitched)
         }
         return stitched
     }
 
     public func captureFullscreen(screen: NSScreen? = nil, delay: Int? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Fullscreen Screenshot") else { return }
-        let delaySeconds = delay ?? AppSettings.shared.captureDelaySeconds
-        Self.afterCountdown(
+        guard environment.ensurePermissions("Fullscreen Screenshot") else { return }
+        let delaySeconds = delay ?? environment.captureDelaySeconds()
+        let environment = self.environment
+        afterCountdown(
             seconds: delaySeconds,
-            screen: { Self.countdownScreen(explicit: screen, active: CaptureService.shared.activeScreen) }
+            screen: { Self.countdownScreen(explicit: screen, active: environment.activeScreen) }
         ) { [weak self] in
             self?.executeFullscreenCapture(screen: screen)
         }
     }
 
     /// Runs `action` after a countdown HUD on `screen()` when `seconds` > 0, otherwise at once
-    private static func afterCountdown(seconds: Int, screen: () -> NSScreen?, action: @escaping () -> Void) {
+    private func afterCountdown(seconds: Int, screen: () -> NSScreen?, action: @escaping () -> Void) {
         if seconds > 0 {
-            CountdownHUDController.shared.startCountdown(seconds: seconds, screen: screen(), onComplete: action)
+            environment.countdown(seconds, screen(), action)
         } else {
             action()
         }
@@ -223,118 +313,170 @@ public final class CaptureManager {
     /// Screen for a repeat countdown: the active one for fullscreen, else the recorded screen
     /// (each falling back to the main screen)
     static func countdownScreen(for mode: LastCaptureRecord.Mode, screens: [NSScreen], active: () -> NSScreen?) -> NSScreen? {
-        guard let screenFrame = mode.screenFrame else { return active() ?? NSScreen.main }
+        guard let screenFrame = mode.screenFrame else { return countdownScreen(explicit: nil, active: active) }
         return screens.first { $0.frame == screenFrame } ?? NSScreen.main
     }
 
     public func repeatPreviousScreenshot(ocrCompletion: ((RecognitionItem?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Repeat Screenshot") else { return }
+        guard environment.ensurePermissions("Repeat Screenshot") else { return }
         guard let last = lastCapture else {
             return
         }
 
-        Self.afterCountdown(
-            seconds: AppSettings.shared.captureDelaySeconds,
-            screen: { Self.countdownScreen(for: last.mode, screens: NSScreen.screens, active: CaptureService.shared.activeScreen) }
+        let environment = self.environment
+        afterCountdown(
+            seconds: environment.captureDelaySeconds(),
+            screen: { Self.countdownScreen(for: last.mode, screens: environment.screens(), active: environment.activeScreen) }
         ) { [weak self] in
             self?.executeRepeatCapture(last, ocrCompletion: ocrCompletion)
         }
     }
 
     private func executeRepeatCapture(_ record: LastCaptureRecord, ocrCompletion: ((RecognitionItem?) -> Void)? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Repeat Screenshot") else { return }
-        switch record.mode {
-        case .fullscreen:
-            executeFullscreenCapture(screen: nil)
+        guard environment.ensurePermissions("Repeat Screenshot") else { return }
+        performRepeat(of: record.mode, ocrCompletion: ocrCompletion)
+    }
 
-        case .region(let selRect, let screenFrame, let displayID):
-            // No full-display fallback: a failed region capture must not silently save the whole screen
-            guard var image = CaptureService.shared.captureRegion(displayID: displayID, selRect: selRect, in: screenFrame.size) else {
-                NSLog("Failed to capture display for repeated region")
-                return
-            }
-
-            if AppSettings.shared.includeCursor {
-                let screen = NSScreen.screens.first {
-                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
-                } ?? NSScreen.main ?? NSScreen()
-                image = CaptureService.shared.compositeCursor(on: image, screen: screen, cropRect: selRect) ?? image
-            }
-            processCapturedImage(image)
-
-        case .scrolling(let selRect, let screenFrame, let displayID):
-            let screen = NSScreen.screens.first {
-                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
-            } ?? NSScreen.screens.first { $0.frame == screenFrame } ?? NSScreen.main
-            guard let targetScreen = screen else {
-                NSLog("No screen available for repeated scrolling capture")
-                return
-            }
-            let region = SelectedRegionInfo(rect: selRect, screen: targetScreen, displayID: displayID)
-            AutoscrollCaptureCoordinator.shared.repeatAutoscrollCapture(region: region)
-
-        case .ocr(let selRect, let screenFrame, let displayID):
-            guard let image = CaptureService.shared.captureRegion(displayID: displayID, selRect: selRect, in: screenFrame.size) else {
-                NSLog("Failed to capture display for repeated OCR")
-                ocrCompletion?(nil)
-                return
-            }
-            recognizeRepeated(image, ocrCompletion: ocrCompletion)
-
+    private func performRepeat(of mode: LastCaptureRecord.Mode, ocrCompletion: ((RecognitionItem?) -> Void)?) {
+        if let area = mode.areaSelection {
+            repeatArea(area, of: mode, ocrCompletion: ocrCompletion)
+            return
+        }
+        switch mode {
         case .window(let windowID, _, let isOCR):
-            // No full-display fallback: the window may have been closed since the original capture
-            guard let image = isOCR
-                    ? CaptureService.shared.captureWindow(windowID)
-                    : CaptureService.shared.captureWindowWithCursor(windowID, includeCursor: AppSettings.shared.includeCursor) else {
-                NSLog("Window %u is no longer available for repeated capture", windowID)
-                if isOCR { ocrCompletion?(nil) }
-                return
-            }
-            if isOCR {
-                recognizeRepeated(image, ocrCompletion: ocrCompletion)
-            } else {
-                processCapturedImage(image)
-            }
+            repeatWindow(windowID, isOCR: isOCR, ocrCompletion: ocrCompletion)
+        default:
+            executeFullscreenCapture(screen: nil)
         }
     }
 
-    private func recognizeRepeated(_ image: CGImage, ocrCompletion: ((RecognitionItem?) -> Void)?) {
-        Self.recognize(image, label: "Repeated OCR Recognition", completion: ocrCompletion)
+    private func repeatArea(_ area: LastCaptureRecord.AreaSelection, of mode: LastCaptureRecord.Mode,
+                            ocrCompletion: ((RecognitionItem?) -> Void)?) {
+        switch mode {
+        case .scrolling:
+            repeatScrolling(area)
+        case .ocr:
+            repeatOCR(area, ocrCompletion: ocrCompletion)
+        default:
+            repeatRegion(area)
+        }
+    }
+
+    private func repeatRegion(_ area: LastCaptureRecord.AreaSelection) {
+        // No full-display fallback: a failed region capture must not silently save the whole screen
+        guard let image = environment.captureRegion(area.displayID, area.rect, area.screenFrame.size) else {
+            NSLog("Failed to capture display for repeated region")
+            return
+        }
+        deliver(withCursor(image, screen: screenOrMain(forDisplayID: area.displayID), cropRect: area.rect))
+    }
+
+    private func repeatScrolling(_ area: LastCaptureRecord.AreaSelection) {
+        guard let targetScreen = scrollingScreen(for: area) else {
+            NSLog("No screen available for repeated scrolling capture")
+            return
+        }
+        environment.repeatAutoscroll(SelectedRegionInfo(rect: area.rect, screen: targetScreen, displayID: area.displayID))
+    }
+
+    private func repeatOCR(_ area: LastCaptureRecord.AreaSelection, ocrCompletion: ((RecognitionItem?) -> Void)?) {
+        guard let image = environment.captureRegion(area.displayID, area.rect, area.screenFrame.size) else {
+            NSLog("Failed to capture display for repeated OCR")
+            ocrCompletion?(nil)
+            return
+        }
+        recognize(image, label: "Repeated OCR Recognition", completion: ocrCompletion)
+    }
+
+    /// No full-display fallback: the window may have been closed since the original capture
+    private func repeatWindow(_ windowID: CGWindowID, isOCR: Bool, ocrCompletion: ((RecognitionItem?) -> Void)?) {
+        if isOCR {
+            repeatWindowOCR(windowID, ocrCompletion: ocrCompletion)
+        } else {
+            repeatWindowShot(windowID)
+        }
+    }
+
+    private func repeatWindowOCR(_ windowID: CGWindowID, ocrCompletion: ((RecognitionItem?) -> Void)?) {
+        guard let image = environment.captureWindow(windowID) else {
+            NSLog("Window %u is no longer available for repeated capture", windowID)
+            ocrCompletion?(nil)
+            return
+        }
+        recognize(image, label: "Repeated OCR Recognition", completion: ocrCompletion)
+    }
+
+    private func repeatWindowShot(_ windowID: CGWindowID) {
+        guard let image = environment.captureWindowWithCursor(windowID, environment.includeCursor()) else {
+            NSLog("Window %u is no longer available for repeated capture", windowID)
+            return
+        }
+        deliver(image)
+    }
+
+    /// The connected screen showing a display
+    private func screen(forDisplayID displayID: CGDirectDisplayID) -> NSScreen? {
+        let environment = self.environment
+        return environment.screens().first { environment.displayID($0) == displayID }
+    }
+
+    /// The screen showing a display, else the main screen
+    private func screenOrMain(forDisplayID displayID: CGDirectDisplayID) -> NSScreen {
+        screen(forDisplayID: displayID) ?? NSScreen.main ?? NSScreen()
+    }
+
+    /// The screen for a repeated scrolling capture: by display, else by recorded frame, else the main screen
+    private func scrollingScreen(for area: LastCaptureRecord.AreaSelection) -> NSScreen? {
+        screen(forDisplayID: area.displayID) ?? environment.screens().first { $0.frame == area.screenFrame } ?? NSScreen.main
     }
 
     private func executeFullscreenCapture(screen: NSScreen? = nil) {
-        guard PermissionsManager.shared.ensurePermissions(for: "Fullscreen Screenshot") else { return }
+        guard environment.ensurePermissions("Fullscreen Screenshot") else { return }
         self.lastCapture = LastCaptureRecord(mode: .fullscreen)
-        if let explicitScreen = screen {
-            let displayID = CaptureService.shared.displayID(for: explicitScreen) ?? CGMainDisplayID()
-            if var image = CaptureService.shared.captureFullscreen(displayID: displayID) {
-                if AppSettings.shared.includeCursor {
-                    image = CaptureService.shared.compositeCursor(on: image, screen: explicitScreen) ?? image
-                }
-                processCapturedImage(image)
-            } else {
-                captureFallback()
-            }
-        } else {
-            guard let result = CaptureService.shared.captureActiveFullscreen(),
-                  var image = result.image else {
-                captureFallback()
-                return
-            }
-            if AppSettings.shared.includeCursor {
-                image = CaptureService.shared.compositeCursor(on: image, screen: result.screen) ?? image
-            }
-            processCapturedImage(image)
+        guard let shot = fullscreenShot(of: screen) else {
+            captureFallback()
+            return
         }
+        deliver(withCursor(shot.image, screen: shot.screen, cropRect: nil))
+    }
+
+    /// The requested screen's display, or the active display when no screen is given
+    private func fullscreenShot(of screen: NSScreen?) -> ScreenShot? {
+        guard let explicitScreen = screen else { return activeScreenShot() }
+        return explicitScreenShot(explicitScreen)
+    }
+
+    private func explicitScreenShot(_ screen: NSScreen) -> ScreenShot? {
+        let displayID = environment.displayID(screen) ?? CGMainDisplayID()
+        return environment.captureDisplay(displayID).map { ($0, screen) }
+    }
+
+    private func activeScreenShot() -> ScreenShot? {
+        guard let result = environment.captureActiveFullscreen(), let image = result.image else { return nil }
+        return (image, result.screen)
+    }
+
+    /// The image with the cursor composited when enabled (unchanged when compositing fails)
+    private func withCursor(_ image: CGImage, screen: NSScreen, cropRect: NSRect?) -> CGImage {
+        guard environment.includeCursor() else { return image }
+        return environment.compositeCursor(image, screen, cropRect) ?? image
     }
 
     private func captureFallback() {
-        let displayID = CGMainDisplayID()
-        guard let cgImage = CGDisplayCreateImage(displayID) else {
+        guard let cgImage = environment.captureDisplay(CGMainDisplayID()) else {
             NSLog("Fallback CGDisplayCreateImage failed for main display ID")
             return
         }
-        processCapturedImage(cgImage)
+        deliver(cgImage)
+    }
+
+    /// Sends an image to the test sink when one is set, else through the pipeline
+    private func deliver(_ image: CGImage) {
+        guard let sink = imageSink else {
+            processCapturedImage(image)
+            return
+        }
+        sink(image)
     }
 
     // MARK: - Image Processing & Fan-out Pipeline
@@ -348,18 +490,32 @@ public final class CaptureManager {
         let format = snapshot.imageFormat
 
         // Perform encoding, save to destination, and launch Impact with the fresh file
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
             Self.runCapturePipeline(
                 cgImage, format: format, copyToClipboard: snapshot.copyToClipboard,
                 encode: { saveService.encodeImage($0, format: format, quality: snapshot.jpgCompressionFactor) },
-                save: { self.saveImageToDisk(data: $0, format: format, settings: settings) },
+                save: {
+                    Self.saveImageToDisk(
+                        data: $0, format: format, folderURL: settings.resolvedSaveDirectoryURL, saveService: saveService,
+                        record: { ScreenshotHistoryService.shared.recordNewScreenshot(fileURL: $0) }
+                    )
+                },
                 present: { savedFileURL in
-                    DispatchQueue.main.async { Self.openInImpact(cgImage, savedFileURL: savedFileURL) }
+                    DispatchQueue.main.async {
+                        Self.openInImpact(
+                            cgImage, savedFileURL: savedFileURL,
+                            openFile: { ImpactLauncher.shared.openImageFile(url: $0) },
+                            openImage: { ImpactLauncher.shared.openImpact(with: $0) }
+                        )
+                    }
                 },
                 copy: { encodedData, savedFileURL in
                     DispatchQueue.main.async {
-                        Self.copyToClipboard(cgImage, encodedData: encodedData, format: format, savedFileURL: savedFileURL, saveService: saveService)
+                        Self.copyToClipboard(
+                            cgImage, encodedData: encodedData, format: format, savedFileURL: savedFileURL,
+                            copyPNG: { saveService.copyToPasteboard(image: $0, pngData: $1, fileURL: $2) },
+                            copyLazy: Self.writeLazyJPG
+                        )
                     }
                 }
             )
@@ -390,34 +546,47 @@ public final class CaptureManager {
         }
     }
 
-    private static func openInImpact(_ cgImage: CGImage, savedFileURL: URL?) {
+    /// Opens the saved file in Impact, or the in-memory image when saving failed
+    static func openInImpact(
+        _ cgImage: CGImage, savedFileURL: URL?, openFile: (URL) -> Void, openImage: (CGImage) -> Void
+    ) {
         if let fileURL = savedFileURL {
-            ImpactLauncher.shared.openImageFile(url: fileURL)
+            openFile(fileURL)
         } else {
-            ImpactLauncher.shared.openImpact(with: cgImage)
+            openImage(cgImage)
         }
     }
 
-    private static func copyToClipboard(_ cgImage: CGImage, encodedData: Data, format: ImageFormat, savedFileURL: URL?, saveService: SaveService) {
+    /// PNG goes to the pasteboard with the image and file; JPG is promised lazily
+    static func copyToClipboard(
+        _ cgImage: CGImage, encodedData: Data, format: ImageFormat, savedFileURL: URL?,
+        copyPNG: (CGImage, Data, URL?) -> Void, copyLazy: (Data) -> Void
+    ) {
         if format == .png {
-            saveService.copyToPasteboard(image: cgImage, pngData: encodedData, fileURL: savedFileURL)
+            copyPNG(cgImage, encodedData, savedFileURL)
         } else {
-            // Promise only the (much smaller) JPG bytes, decoded if something pastes: capturing the
-            // CGImage would pin the raw bitmap (hundreds of MB for a scroll capture) until the
-            // clipboard changes. Pasted pixels then match the saved JPG.
-            LazyImagePasteboard.write(pngData: nil) { LazyImagePasteboard.decodeImage(from: encodedData) }
+            copyLazy(encodedData)
         }
+    }
+
+    /// Promise only the (much smaller) JPG bytes, decoded if something pastes: capturing the
+    /// CGImage would pin the raw bitmap (hundreds of MB for a scroll capture) until the
+    /// clipboard changes. Pasted pixels then match the saved JPG.
+    private static func writeLazyJPG(_ encodedData: Data) {
+        LazyImagePasteboard.write(pngData: nil) { LazyImagePasteboard.decodeImage(from: encodedData) }
     }
 
     // MARK: - File Serialization Helper
 
-    private func saveImageToDisk(data: Data, format: ImageFormat, settings: AppSettings) -> URL? {
-        let folderURL = settings.resolvedSaveDirectoryURL
-        let destinationURL = SaveService.shared.resolveUniqueDestinationURL(in: folderURL, format: format)
+    /// Saves the encoded image under a unique name in the folder and records it in the history
+    static func saveImageToDisk(
+        data: Data, format: ImageFormat, folderURL: URL, saveService: SaveService, record: (URL) -> Void
+    ) -> URL? {
+        let destinationURL = saveService.resolveUniqueDestinationURL(in: folderURL, format: format)
 
         do {
-            try SaveService.shared.saveImageData(data, to: folderURL, filename: destinationURL.lastPathComponent)
-            ScreenshotHistoryService.shared.recordNewScreenshot(fileURL: destinationURL)
+            try saveService.saveImageData(data, to: folderURL, filename: destinationURL.lastPathComponent)
+            record(destinationURL)
             NSLog("Screenshot saved to disk: %@", destinationURL.path)
             return destinationURL
         } catch {
