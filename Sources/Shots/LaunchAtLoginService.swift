@@ -63,7 +63,7 @@ public final class LaunchAtLoginService {
         }
     }
 
-    private static func querySystemStatus() -> Bool? {
+    static func querySystemStatus() -> Bool? {
         if #available(macOS 13.0, *) {
             return SMAppService.mainApp.status == .enabled
         }
@@ -86,24 +86,46 @@ public final class LaunchAtLoginService {
     }
 
     private static func systemSetLaunchAtLogin(_ enabled: Bool) throws -> Bool {
+        return try performLoginItemChange(enabled, modern: modernLoginItemBackend, legacy: legacySetLaunchAtLogin)
+    }
+
+    /// Uses the SMAppService backend when there is one (it reports failure by throwing), else the legacy call
+    static func performLoginItemChange(
+        _ enabled: Bool,
+        modern: ((Bool) throws -> Void)?,
+        legacy: (Bool) -> Bool
+    ) throws -> Bool {
+        guard let modern = modern else { return legacy(enabled) }
+        try modern(enabled)
+        return true
+    }
+
+    /// The SMAppService login-item backend (macOS 13+); nil on older systems. Building it calls nothing.
+    static var modernLoginItemBackend: ((Bool) throws -> Void)? {
         if #available(macOS 13.0, *) {
-            try applyLoginItemChange(
-                enable: enabled,
-                isEnabled: SMAppService.mainApp.status == .enabled,
-                register: { try SMAppService.mainApp.register() },
-                unregister: { try SMAppService.mainApp.unregister() }
-            )
-            return true
+            return { enabled in
+                try applyLoginItemChange(
+                    enable: enabled,
+                    isEnabled: SMAppService.mainApp.status == .enabled,
+                    register: { try SMAppService.mainApp.register() },
+                    unregister: { try SMAppService.mainApp.unregister() }
+                )
+            }
         }
-        return legacySetLaunchAtLogin(enabled)
+        return nil
     }
 
     private static func legacySetLaunchAtLogin(_ enabled: Bool) -> Bool {
-        #if !targetEnvironment(simulator)
-        if let bundleID = Bundle.main.bundleIdentifier {
-            return SMLoginItemSetEnabled(bundleID as CFString, enabled)
-        }
-        #endif
+        #if targetEnvironment(simulator)
         return true
+        #else
+        return legacySetLaunchAtLogin(enabled, bundleID: Bundle.main.bundleIdentifier) { SMLoginItemSetEnabled($0 as CFString, $1) }
+        #endif
+    }
+
+    /// The pre-macOS 13 login item call for this bundle; succeeds trivially without a bundle identifier
+    static func legacySetLaunchAtLogin(_ enabled: Bool, bundleID: String?, setEnabled: (String, Bool) -> Bool) -> Bool {
+        guard let bundleID = bundleID else { return true }
+        return setEnabled(bundleID, enabled)
     }
 }

@@ -61,16 +61,23 @@ public final class ImpactLauncher {
         // PNG-encoding a 20,000 px scrolling capture takes hundreds of ms: never on the caller's (main) thread
         DispatchQueue.global(qos: .userInitiated).async {
             let tempDirectory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            Self.purgeStaleTempCaptures(in: tempDirectory)
-
-            // Save to temporary PNG file via fast hardware ImageIO and launch Impact.app
-            guard let tempURL = Self.writeTempCapture(image, in: tempDirectory) else {
-                // Nothing to open: never hand Impact (or the default app) a URL that does not exist
-                NSLog("ImpactLauncher: failed to write temporary capture; not opening Impact")
-                return
+            Self.prepareHandOff(image, in: tempDirectory) { tempURL in
+                DispatchQueue.main.async { self.openImageFile(url: tempURL) }
             }
-            DispatchQueue.main.async { self.openImageFile(url: tempURL) }
         }
+    }
+
+    /// Purges stale hand-off files, writes the image to a new one and passes its URL to `deliver`
+    static func prepareHandOff(_ image: CGImage, in tempDirectory: URL, deliver: (URL) -> Void) {
+        purgeStaleTempCaptures(in: tempDirectory)
+
+        // Save to temporary PNG file via fast hardware ImageIO and launch Impact.app
+        guard let tempURL = writeTempCapture(image, in: tempDirectory) else {
+            // Nothing to open: never hand Impact (or the default app) a URL that does not exist
+            NSLog("ImpactLauncher: failed to write temporary capture; not opening Impact")
+            return
+        }
+        deliver(tempURL)
     }
 
     /// Encodes the image to a uniquely named capture_*.png in `directory`; nil if encoding or writing failed
@@ -119,13 +126,22 @@ public final class ImpactLauncher {
     }
 
     public func openImageFile(url: URL) {
-        if let impactURL = findImpactAppURL() {
-            let config = NSWorkspace.OpenConfiguration()
-            NSWorkspace.shared.open([url], withApplicationAt: impactURL, configuration: config, completionHandler: nil)
+        Self.open(
+            url,
+            impactAppURL: findImpactAppURL(),
+            openWithApp: { file, app in
+                NSWorkspace.shared.open([file], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+            },
+            openDefault: { _ = NSWorkspace.shared.open($0) }
+        )
+    }
+
+    /// Opens the file in Impact.app when it was found; otherwise with the default handler
+    static func open(_ url: URL, impactAppURL: URL?, openWithApp: (URL, URL) -> Void, openDefault: (URL) -> Void) {
+        guard let impactURL = impactAppURL else {
+            openDefault(url)
             return
         }
-
-        // If Impact.app is not installed, open the existing file directly with default handler
-        NSWorkspace.shared.open(url)
+        openWithApp(url, impactURL)
     }
 }

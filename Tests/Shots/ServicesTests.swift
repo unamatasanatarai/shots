@@ -376,26 +376,41 @@ enum ServicesTests {
             let image = makeImage(width: 7, height: 5)
             let service = ScreenshotHistoryService()
             let saver = SaveService()
+            let pb = makePasteboard()
+            defer { pb.releaseGlobally() }
 
             let jpgURL = dir.appendingPathComponent("shot_a.jpg")
             try? saver.encodeImage(image, format: .jpg)?.write(to: jpgURL)
             let decodedJPG = ScreenshotHistoryService.decodeImageFile(jpgURL)
             assert(decodedJPG?.width == 7 && decodedJPG?.height == 5, "ImageIO decodes the JPG")
-            assert(service.copyScreenshotToClipboard(fileURL: jpgURL), "JPG copied")
+            assert(service.copyScreenshotToClipboard(fileURL: jpgURL, to: pb), "JPG copied")
+            assert(!ScreenshotHistoryService.copyPNGFile(jpgURL, to: pb), "A JPG is not copied as PNG data")
+            let jpgPNG = pb.data(forType: .png).flatMap(LazyImagePasteboard.decodeImage(from:))
+            assert(jpgPNG?.width == 7 && jpgPNG?.height == 5, "Decoded JPG offered as PNG on the given pasteboard")
 
             let pngURL = dir.appendingPathComponent("shot_b.png")
-            try? saver.encodePNG(image: image)?.write(to: pngURL)
-            assert(service.copyScreenshotToClipboard(fileURL: pngURL), "PNG copied")
+            let pngBytes = saver.encodePNG(image: image)
+            try? pngBytes?.write(to: pngURL)
+            assert(service.copyScreenshotToClipboard(fileURL: pngURL, to: pb), "PNG copied")
+            assert(pb.data(forType: .png) == pngBytes, "PNG file bytes placed as is")
+            let tiff = pb.data(forType: .tiff).flatMap(LazyImagePasteboard.decodeImage(from:))
+            assert(tiff?.width == 7, "TIFF rendered on demand from the PNG")
+
+            // The decoder path copies any image; an unreadable .png is not taken by the PNG path
+            let renamedJPG = dir.appendingPathComponent("shot_d.png")
+            try? saver.encodeImage(image, format: .jpg)?.write(to: renamedJPG)
+            assert(ScreenshotHistoryService.copyDecodedImage(renamedJPG, to: pb), "Decoder copies any image")
+            assert(!ScreenshotHistoryService.copyPNGFile(dir.appendingPathComponent("gone.png"), to: pb), "Unreadable PNG")
 
             let garbage = dir.appendingPathComponent("shot_c.jpg")
             try? Data("not an image".utf8).write(to: garbage)
             assert(ScreenshotHistoryService.decodeImageFile(garbage) == nil, "Undecodable file")
             assert(ScreenshotHistoryService.decodeViaNSImage(garbage) == nil, "NSImage cannot read it either")
-            assert(!service.copyScreenshotToClipboard(fileURL: garbage), "Undecodable file is not copied")
+            assert(!service.copyScreenshotToClipboard(fileURL: garbage, to: pb), "Undecodable file is not copied")
             let viaNSImage = ScreenshotHistoryService.decodeViaNSImage(jpgURL)
             assert(viaNSImage?.width == 7, "NSImage fallback decodes a real image")
 
-            assert(!service.copyScreenshotToClipboard(fileURL: dir.appendingPathComponent("missing.png")), "Missing file")
+            assert(!service.copyScreenshotToClipboard(fileURL: dir.appendingPathComponent("missing.png"), to: pb), "Missing file")
         }
 
         // MARK: - StatusBarController
@@ -462,6 +477,319 @@ enum ServicesTests {
             assert(!controller.historyScanPending, "Pending request consumed")
             assert(controller.historyScanGeneration == generation + 1 && controller.isHistoryScanRunning, "Next scan started")
         }
+
+        testRunner("Services - Status bar icon and recent screenshots title") {
+            let asset = NSImage(size: NSSize(width: 4, height: 4))
+            let symbol = NSImage(size: NSSize(width: 5, height: 5))
+            let fallback = NSImage(size: NSSize(width: 6, height: 6))
+            var asked: [String] = []
+            let fromAsset = StatusBarController.statusIcon(asset: asset, symbol: { asked.append("symbol"); return symbol }, fallback: { asked.append("fallback"); return fallback })
+            assert(fromAsset === asset && asset.isTemplate && asked.isEmpty, "Asset icon wins, nothing else built")
+            let fromSymbol = StatusBarController.statusIcon(asset: nil, symbol: { asked.append("symbol"); return symbol }, fallback: { asked.append("fallback"); return fallback })
+            assert(fromSymbol === symbol && symbol.isTemplate && asked == ["symbol"], "SF Symbol next")
+            asked = []
+            let fromFallback = StatusBarController.statusIcon(asset: nil, symbol: { asked.append("symbol"); return nil }, fallback: { asked.append("fallback"); return fallback })
+            assert(fromFallback === fallback && fallback.isTemplate && asked == ["symbol", "fallback"], "Drawn fallback last")
+            let drawn = StatusBarController.createFallbackIcon()
+            assert(drawn.size == NSSize(width: 18, height: 18) && drawn.isTemplate, "Fallback icon is an 18 pt template")
+
+            assert(StatusBarController.recentScreenshotsTitle(count: 0) == "Recent Screenshots", "No count when empty")
+            assert(StatusBarController.recentScreenshotsTitle(count: 3) == "Recent Screenshots (3)", "Count shown")
+        }
+
+        testRunner("Services - Status bar tools are gated by permissions and scheduled") {
+            let controller = StatusBarController()
+            defer { NSStatusBar.system.removeStatusItem(controller.currentStatusItem) }
+            var gated: [String] = []
+            var scheduled: [() -> Void] = []
+            var granted = false
+            controller.ensurePermissions = { gated.append($0); return granted }
+            controller.scheduleTool = { scheduled.append($0) }
+
+            var started = 0
+            controller.runTool("Probe") { started += 1 }
+            assert(gated == ["Probe"] && scheduled.isEmpty, "Blocked tool is not scheduled")
+            granted = true
+            controller.runTool("Probe") { started += 1 }
+            assert(scheduled.count == 1 && started == 0, "Granted tool is scheduled, not started inline")
+            scheduled = []
+            controller.runTool("Probe") { started += 1 }
+            scheduled.forEach { $0() }
+            assert(started == 1, "The scheduled closure starts the tool")
+
+            // Every tool item in the menu goes through the gate under its own name (closures are not run)
+            gated = []
+            scheduled = []
+            granted = false
+            let toolTitles = ["Capture Region", "Repeat Previous Screenshot", "Capture Fullscreen", "OCR Recognition",
+                              "Scrolling Capture", "Screen Ruler", "Color Picker"]
+            for title in toolTitles {
+                guard let item = controller.currentMenu.items.first(where: { $0.title == title }), let action = item.action else {
+                    assertionFailure("Menu item \(title) missing")
+                    continue
+                }
+                _ = NSApp.sendAction(action, to: item.target, from: item)
+            }
+            assert(gated == ["Capture Region", "Repeat Screenshot", "Capture Fullscreen", "OCR Recognition",
+                             "Scrolling Capture", "Screen Ruler", "Color Picker"], "Tool names (got \(gated))")
+            assert(scheduled.isEmpty, "Nothing scheduled while permissions are missing")
+            granted = true
+            controller.colorPickerAction()
+            assert(scheduled.count == 1, "Granted menu tool scheduled")
+        }
+
+        testRunner("Services - Status bar opens a recent screenshot in Impact") {
+            let controller = StatusBarController()
+            defer { NSStatusBar.system.removeStatusItem(controller.currentStatusItem) }
+            var opened: [URL] = []
+            controller.openInImpact = { opened.append($0) }
+            let item = NSMenuItem(title: "Open in Impact", action: nil, keyEquivalent: "")
+            controller.openRecentInImpactAction(item)
+            assert(opened.isEmpty, "No file, nothing opened")
+            let file = URL(fileURLWithPath: "/tmp/shot_x.png")
+            item.representedObject = file
+            controller.openRecentInImpactAction(item)
+            assert(opened == [file], "The item's file is opened")
+        }
+
+        testRunner("Services - Status bar refreshes on settings changes from any thread") {
+            let controller = StatusBarController()
+            defer { NSStatusBar.system.removeStatusItem(controller.currentStatusItem) }
+            guard let region = controller.currentMenu.items.first(where: { $0.title == "Capture Region" }) else {
+                assertionFailure("Capture Region item missing")
+                return
+            }
+            region.title = "stale"
+            controller.settingsDidChange()
+            assert(region.title == "Capture Region", "Main-thread change applied at once")
+
+            region.title = "stale"
+            let done = DispatchSemaphore(value: 0)
+            let thread = Thread {
+                controller.settingsDidChange()
+                done.signal()
+            }
+            thread.start()
+            done.wait()
+            assert(region.title == "stale", "Background change is not applied off the main thread")
+            let deadline = Date().addingTimeInterval(1.0)
+            while region.title == "stale" && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            assert(region.title == "Capture Region", "Background change applied on the main thread")
+        }
+
+        // MARK: - ScreenshotHistoryService helpers
+
+        testRunner("Services - History items compare by file and name") {
+            let date = Date()
+            let a = ScreenshotHistoryItem(fileURL: URL(fileURLWithPath: "/tmp/x/../shot_1.png"), filename: "shot_1.png", modificationDate: date)
+            let b = ScreenshotHistoryItem(fileURL: URL(fileURLWithPath: "/tmp/shot_1.png"), filename: "shot_1.png", modificationDate: date.addingTimeInterval(5))
+            let otherName = ScreenshotHistoryItem(fileURL: URL(fileURLWithPath: "/tmp/shot_1.png"), filename: "renamed.png", modificationDate: date)
+            let otherFile = ScreenshotHistoryItem(fileURL: URL(fileURLWithPath: "/tmp/shot_2.png"), filename: "shot_1.png", modificationDate: date)
+            assert(a == b, "Standardized file URL and name match; date ignored")
+            assert(b != otherName, "Different name")
+            assert(b != otherFile, "Different file")
+        }
+
+        testRunner("Services - History scans, filters and thumbnails screenshots") {
+            let fm = FileManager.default
+            let dir = makeTempDirectory()
+            defer { try? fm.removeItem(at: dir) }
+            let now = Date()
+            let image = makeImage(width: 40, height: 20)
+            let pngURL = dir.appendingPathComponent("shot_new.png")
+            try? SaveService().encodePNG(image: image)?.write(to: pngURL)
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: pngURL.path)
+            let jpeg = touch(dir, "shot_old.JPEG", modified: now.addingTimeInterval(-60))
+            _ = touch(dir, "shot_note.txt", modified: now)
+            _ = touch(dir, "img_1.png", modified: now)
+
+            let entries = ScreenshotHistoryService.screenshotEntries(in: dir).sorted { $0.modDate > $1.modDate }
+            assert(entries.map { $0.url.lastPathComponent } == ["shot_new.png", "shot_old.JPEG"], "Only shot_ images (got \(entries.map { $0.url.lastPathComponent }))")
+            assert(abs(entries[1].modDate.timeIntervalSince(now.addingTimeInterval(-60))) < 1, "Modification date read")
+            assert(ScreenshotHistoryService.screenshotEntries(in: dir.appendingPathComponent("missing")).isEmpty, "Unreadable folder")
+            assert(ScreenshotHistoryService.screenshotEntry(URL(fileURLWithPath: "/x/shot_1.gif")) == nil, "Other extension")
+            let ghost = ScreenshotHistoryService.screenshotEntry(dir.appendingPathComponent("shot_ghost.png"))
+            assert(ghost?.modDate == Date.distantPast, "Unknown date sorts last")
+            let fallback = Date(timeIntervalSince1970: 42)
+            assert(ScreenshotHistoryService.modificationDate(of: dir.appendingPathComponent("nope"), fallback: fallback) == fallback, "Fallback date")
+
+            let service = ScreenshotHistoryService()
+            let items = service.fetchRecentScreenshots(limit: 1, directoryURL: dir)
+            assert(items.map(\.filename) == ["shot_new.png"] && service.recentItems == items, "Newest first, limited")
+            assert(items.first?.thumbnail?.size == NSSize(width: 36, height: 36), "Thumbnail generated")
+            assert(service.fetchRecentScreenshots(directoryURL: dir.appendingPathComponent("missing")).isEmpty && service.recentItems.isEmpty,
+                   "Unreadable folder clears the list")
+
+            let thumb = service.generateThumbnail(for: pngURL, maxPixelSize: 16)
+            assert(thumb?.size == NSSize(width: 16, height: 16), "Thumbnail at the requested size")
+            assert(service.generateThumbnail(for: pngURL, maxPixelSize: 30) === thumb, "Cached thumbnail reused")
+            let fresh = ScreenshotHistoryService.makeThumbnail(for: pngURL, maxPixelSize: 16)
+            assert(fresh?.size == NSSize(width: 16, height: 16), "Thumbnail size")
+            assert(service.generateThumbnail(for: jpeg) == nil, "Undecodable file has no thumbnail")
+            assert(service.generateThumbnail(for: dir.appendingPathComponent("missing.png")) == nil, "Missing file has no thumbnail")
+        }
+
+        // MARK: - SaveService reveal
+
+        testRunner("Services - SaveService reveals the latest screenshot") {
+            let fm = FileManager.default
+            let dir = makeTempDirectory()
+            defer { try? fm.removeItem(at: dir) }
+            let service = SaveService()
+            var revealed: [[URL]] = []
+            assert(!service.revealLatestScreenshot(directoryURL: dir) { revealed.append($0) }, "Nothing to reveal")
+            assert(revealed.isEmpty, "Reveal not called")
+            let shot = touch(dir, "shot_1.png", modified: Date())
+            assert(service.revealLatestScreenshot(directoryURL: dir) { revealed.append($0) }, "Revealed")
+            assert(revealed.map { $0.map(\.lastPathComponent) } == [[shot.lastPathComponent]], "The newest file is selected")
+        }
+
+        // MARK: - AppConfig & AppDelegate
+
+        testRunner("Services - AppConfig copyright") {
+            let copyright = AppConfig.copyright
+            if let bundled = Bundle.main.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String {
+                assert(copyright == bundled, "Bundled copyright")
+            } else {
+                let year = Calendar.current.component(.year, from: Date())
+                assert(copyright == "Copyright © \(year). All rights reserved.", "Fallback copyright (got \(copyright))")
+            }
+        }
+
+        testRunner("Services - AppDelegate schedules opening the --impact argument") {
+            var scheduled: [() -> Void] = []
+            var opened: [URL] = []
+            AppDelegate.openImpactArgument(in: ["Shots"], schedule: { scheduled.append($0) }, open: { opened.append($0) })
+            assert(scheduled.isEmpty, "No argument, nothing scheduled")
+            AppDelegate.openImpactArgument(in: ["Shots", "--impact", "/tmp/a.png"], schedule: { scheduled.append($0) }, open: { opened.append($0) })
+            assert(scheduled.count == 1 && opened.isEmpty, "Opening is deferred")
+            scheduled.forEach { $0() }
+            assert(opened == [URL(fileURLWithPath: "/tmp/a.png")], "The argument file is opened")
+        }
+
+        // MARK: - ImpactLauncher hand-off
+
+        testRunner("Services - ImpactLauncher hands off a fresh capture and opens it") {
+            let fm = FileManager.default
+            let dir = makeTempDirectory()
+            defer { try? fm.removeItem(at: dir) }
+            let stale = touch(dir, "capture_old.png", modified: Date().addingTimeInterval(-7200))
+            var delivered: [URL] = []
+            ImpactLauncher.prepareHandOff(makeImage(width: 3, height: 2), in: dir) { delivered.append($0) }
+            assert(!fm.fileExists(atPath: stale.path), "Stale hand-off purged")
+            assert(delivered.count == 1 && delivered[0].lastPathComponent.hasPrefix("capture_"), "New hand-off delivered")
+            let written = delivered.first.flatMap { try? Data(contentsOf: $0) }.flatMap(LazyImagePasteboard.decodeImage(from:))
+            assert(written?.width == 3 && written?.height == 2, "Hand-off holds the image")
+
+            delivered = []
+            ImpactLauncher.prepareHandOff(makeImage(width: 3, height: 2), in: dir.appendingPathComponent("missing")) { delivered.append($0) }
+            assert(delivered.isEmpty, "Failed write delivers nothing")
+
+            var calls: [String] = []
+            let file = URL(fileURLWithPath: "/tmp/capture.png")
+            let app = URL(fileURLWithPath: "/Applications/Impact.app")
+            ImpactLauncher.open(file, impactAppURL: app, openWithApp: { calls.append("app:\($0.lastPathComponent)>\($1.lastPathComponent)") },
+                                openDefault: { calls.append("default:\($0.lastPathComponent)") })
+            ImpactLauncher.open(file, impactAppURL: nil, openWithApp: { calls.append("app:\($0.lastPathComponent)>\($1.lastPathComponent)") },
+                                openDefault: { calls.append("default:\($0.lastPathComponent)") })
+            assert(calls == ["app:capture.png>Impact.app", "default:capture.png"], "Impact when found, default app otherwise (got \(calls))")
+        }
+
+        // MARK: - LaunchAtLoginService backends
+
+        testRunner("Services - LaunchAtLogin picks the modern or legacy backend") {
+            struct Failure: Error {}
+            var calls: [String] = []
+            let legacy: (Bool) -> Bool = { calls.append("legacy:\($0)"); return false }
+            let viaLegacy = try LaunchAtLoginService.performLoginItemChange(true, modern: nil, legacy: legacy)
+            assert(!viaLegacy && calls == ["legacy:true"], "Legacy result returned")
+            calls = []
+            let viaModern = try LaunchAtLoginService.performLoginItemChange(false, modern: { calls.append("modern:\($0)") }, legacy: legacy)
+            assert(viaModern && calls == ["modern:false"], "Modern backend succeeds without the legacy call")
+            var threw = false
+            do {
+                _ = try LaunchAtLoginService.performLoginItemChange(true, modern: { _ in throw Failure() }, legacy: legacy)
+            } catch {
+                threw = error is Failure
+            }
+            assert(threw, "Modern errors propagate")
+
+            var set: [String] = []
+            assert(LaunchAtLoginService.legacySetLaunchAtLogin(true, bundleID: nil) { id, _ in set.append(id); return false }, "No bundle ID succeeds trivially")
+            assert(set.isEmpty, "Nothing registered without a bundle ID")
+            assert(!LaunchAtLoginService.legacySetLaunchAtLogin(true, bundleID: "com.x") { set.append("\($0):\($1)"); return false }, "System result returned")
+            assert(set == ["com.x:true"], "Bundle ID and state passed on")
+
+            // Only builds the backend / reads the status; nothing is registered
+            if #available(macOS 13.0, *) {
+                assert(LaunchAtLoginService.modernLoginItemBackend != nil, "SMAppService backend available")
+                assert(LaunchAtLoginService.querySystemStatus() != nil, "Status API available")
+            } else {
+                assert(LaunchAtLoginService.modernLoginItemBackend == nil, "No SMAppService before macOS 13")
+                assert(LaunchAtLoginService.querySystemStatus() == nil, "No status API before macOS 13")
+            }
+        }
+
+        // MARK: - LazyImagePasteboard provider
+
+        testRunner("Services - LazyImagePasteboard renders promised data on request") {
+            let image = makeImage(width: 9, height: 3)
+            var renders = 0
+            let lazy = LazyImagePasteboard(makeImage: { renders += 1; return image }, pngData: nil)
+            let tiff = lazy.data(for: .tiff)
+            assert(tiff.flatMap(LazyImagePasteboard.decodeImage(from:))?.width == 9, "TIFF rendered")
+            let png = lazy.data(for: .png)
+            assert(png?.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]) && renders == 2, "PNG rendered")
+            assert(lazy.data(for: .png) == png && renders == 2, "PNG kept for later requests")
+
+            let given = Data([1, 2, 3])
+            let encoded = LazyImagePasteboard(makeImage: { renders += 1; return nil }, pngData: given)
+            assert(encoded.data(for: .png) == given && renders == 2, "Given PNG returned as is")
+            assert(encoded.data(for: .tiff) == nil && renders == 3, "No image, no TIFF")
+            let empty = LazyImagePasteboard(makeImage: { nil }, pngData: nil)
+            assert(empty.data(for: .png) == nil, "No image, no PNG")
+
+            let pb = makePasteboard()
+            defer { pb.releaseGlobally() }
+            SaveService().copyToPasteboard(image: image, pasteboard: pb)
+            assert(pb.data(forType: .png).flatMap(LazyImagePasteboard.decodeImage(from:))?.height == 3, "SaveService writes to the given pasteboard")
+            LazyImagePasteboard.write(image: image, pngData: png, to: pb)
+            assert(pb.data(forType: .png) == png, "Encoded PNG placed as is")
+        }
+
+        // MARK: - OCRNotificationController screen choice
+
+        testRunner("Services - OCR toast picks the screen under the mouse") {
+            let screens = NSScreen.screens
+            let far = NSPoint(x: -1_000_000, y: -1_000_000)
+            assert(OCRNotificationController.targetScreen(containing: far, in: [], main: nil) == nil, "No screens")
+            if let screen = screens.first {
+                let center = NSPoint(x: screen.frame.midX, y: screen.frame.midY)
+                assert(OCRNotificationController.targetScreen(containing: center, in: [screen], main: nil) === screen, "Screen under the point")
+                assert(OCRNotificationController.targetScreen(containing: far, in: [], main: screen) === screen, "Main screen next")
+                assert(OCRNotificationController.targetScreen(containing: far, in: [screen], main: nil) === screen, "First screen last")
+                assert(screens.contains { $0 === OCRNotificationController().findTargetScreen() }, "A real screen is chosen")
+            }
+        }
+
+        // MARK: - PermissionsManager relaunch
+
+        testRunner("Services - Permissions relaunch helper quits only once started") {
+            let helper = PermissionsManager.makeRelaunchHelper(bundlePath: "/Applications/Shots.app", pid: 4242)
+            assert(helper.executableURL?.path == "/bin/sh", "Shell helper")
+            assert(helper.arguments?.count == 3 && helper.arguments?[1].contains("kill -0 4242") == true
+                   && helper.arguments?[2] == "/Applications/Shots.app", "Waits for this process, then opens the bundle")
+
+            struct Failure: Error {}
+            var events: [String] = []
+            PermissionsManager.launchRelaunchHelper(helper, run: { _ in events.append("run") }, terminate: { events.append("terminate") })
+            assert(events == ["run", "terminate"], "Started helper, then quit")
+            events = []
+            PermissionsManager.launchRelaunchHelper(helper, run: { _ in throw Failure() }, terminate: { events.append("terminate") })
+            assert(events.isEmpty, "Failed helper keeps Shots running")
+        }
     }
 
     // MARK: - Helpers
@@ -496,6 +824,10 @@ enum ServicesTests {
             }
         )
         return (pm, log)
+    }
+
+    private static func makePasteboard() -> NSPasteboard {
+        return NSPasteboard(name: NSPasteboard.Name("ShotsServicesTests.\(UUID().uuidString)"))
     }
 
     private static func withIsolatedSettings(_ body: (AppSettings) -> Void) {

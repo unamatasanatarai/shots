@@ -40,21 +40,23 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-        if let button = statusItem.button {
-            if let assetImage = NSImage(named: "StatusBarIcon") {
-                assetImage.isTemplate = true
-                button.image = assetImage
-            } else if let symbolImage = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "Shots") {
-                symbolImage.isTemplate = true
-                button.image = symbolImage
-            } else {
-                button.image = createFallbackIcon()
-            }
-            button.toolTip = "Shots — Click for options or press \(AppSettings.shared.hotkeyDisplayString)"
-        }
+        guard let button = statusItem.button else { return }
+        button.image = Self.statusIcon(
+            asset: NSImage(named: "StatusBarIcon"),
+            symbol: { NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "Shots") },
+            fallback: Self.createFallbackIcon
+        )
+        button.toolTip = "Shots — Click for options or press \(AppSettings.shared.hotkeyDisplayString)"
     }
 
-    private func createFallbackIcon() -> NSImage {
+    /// The asset icon, else the SF Symbol, else the drawn fallback; always a template image
+    static func statusIcon(asset: NSImage?, symbol: () -> NSImage?, fallback: () -> NSImage) -> NSImage {
+        let image = asset ?? symbol() ?? fallback()
+        image.isTemplate = true
+        return image
+    }
+
+    static func createFallbackIcon() -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
             let path = NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 2), xRadius: 3, yRadius: 3)
@@ -250,21 +252,30 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         recentMenu.removeAllItems()
 
         let recents = items ?? ScreenshotHistoryService.shared.recentItems
-        if recents.isEmpty {
-            let emptyItem = NSMenuItem(title: "No Recent Screenshots", action: nil, keyEquivalent: "")
-            emptyItem.isEnabled = false
-            recentMenu.addItem(emptyItem)
-            recentScreenshotsMenuItem.title = "Recent Screenshots"
-        } else {
-            recentScreenshotsMenuItem.title = "Recent Screenshots (\(recents.count))"
-            for item in recents {
-                recentMenu.addItem(makeRecentScreenshotItem(for: item))
-            }
-        }
+        recentScreenshotsMenuItem.title = Self.recentScreenshotsTitle(count: recents.count)
+        addRecentItems(recents, to: recentMenu)
 
         // Explicit "Open Screenshots Folder" menu item
         recentMenu.addItem(NSMenuItem.separator())
         recentMenu.addItem(makeMenuItem("Open Screenshots Folder", action: #selector(openFolderAction), symbol: "folder"))
+    }
+
+    /// "Recent Screenshots", with the count when there are any
+    static func recentScreenshotsTitle(count: Int) -> String {
+        return count == 0 ? "Recent Screenshots" : "Recent Screenshots (\(count))"
+    }
+
+    /// One item per recent screenshot, or a disabled placeholder when there are none
+    private func addRecentItems(_ recents: [ScreenshotHistoryItem], to recentMenu: NSMenu) {
+        guard !recents.isEmpty else {
+            let emptyItem = NSMenuItem(title: "No Recent Screenshots", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            recentMenu.addItem(emptyItem)
+            return
+        }
+        for item in recents {
+            recentMenu.addItem(makeRecentScreenshotItem(for: item))
+        }
     }
 
     /// One recent screenshot: clicking reveals it; its submenu offers Open in Impact, Reveal in Finder
@@ -339,9 +350,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Actions
 
+    /// Opens a file in Impact (replaceable in tests so nothing is launched)
+    var openInImpact: (URL) -> Void = { ImpactLauncher.shared.openImageFile(url: $0) }
+
+    /// The permission gate in front of every capture tool (replaceable in tests)
+    var ensurePermissions: (String) -> Bool = { PermissionsManager.shared.ensurePermissions(for: $0) }
+
+    /// Starts a tool shortly after the menu closed, so the menu is not in the capture (replaceable in tests)
+    var scheduleTool: (@escaping () -> Void) -> Void = { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: $0) }
+
     @objc public func openRecentInImpactAction(_ sender: NSMenuItem) {
         guard let fileURL = sender.representedObject as? URL else { return }
-        ImpactLauncher.shared.openImageFile(url: fileURL)
+        openInImpact(fileURL)
     }
 
     @objc private func openPermissionsAction() {
@@ -349,53 +369,38 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         PreferencesWindowController.shared.showWindow()
     }
 
+    /// Runs `start` (scheduled) when the permissions for `toolName` are granted
+    func runTool(_ toolName: String, _ start: @escaping () -> Void) {
+        guard ensurePermissions(toolName) else { return }
+        scheduleTool(start)
+    }
+
     @objc private func captureRegionAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "Capture Region") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.startRegionCapture()
-        }
+        runTool("Capture Region") { CaptureManager.shared.startRegionCapture() }
     }
 
     @objc private func repeatScreenshotAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "Repeat Screenshot") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.repeatPreviousScreenshot()
-        }
+        runTool("Repeat Screenshot") { CaptureManager.shared.repeatPreviousScreenshot() }
     }
 
     @objc private func captureFullscreenAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "Capture Fullscreen") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.captureFullscreen()
-        }
+        runTool("Capture Fullscreen") { CaptureManager.shared.captureFullscreen() }
     }
 
     @objc public func ocrRecognitionAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "OCR Recognition") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.startOCRRecognition()
-        }
+        runTool("OCR Recognition") { CaptureManager.shared.startOCRRecognition() }
     }
 
     @objc public func scrollingCaptureAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "Scrolling Capture") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.startScrollingCapture()
-        }
+        runTool("Scrolling Capture") { CaptureManager.shared.startScrollingCapture() }
     }
 
     @objc public func screenRulerAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "Screen Ruler") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.startRuler()
-        }
+        runTool("Screen Ruler") { CaptureManager.shared.startRuler() }
     }
 
     @objc public func colorPickerAction() {
-        guard PermissionsManager.shared.ensurePermissions(for: "Color Picker") else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CaptureManager.shared.startColorPicker()
-        }
+        runTool("Color Picker") { CaptureManager.shared.startColorPicker() }
     }
 
     @objc private func openPreferencesAction() {
@@ -411,7 +416,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc private func settingsDidChange() {
+    @objc func settingsDidChange() {
         if Thread.isMainThread {
             updateMenuItemsState()
         } else {

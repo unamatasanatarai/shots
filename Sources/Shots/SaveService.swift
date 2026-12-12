@@ -164,23 +164,32 @@ public final class SaveService {
 
     // MARK: - Pasteboard Operations
 
-    /// Copies a CGImage and optional raw PNG data to the general system pasteboard.
-    public func copyToPasteboard(image: CGImage, pngData: Data? = nil, fileURL: URL? = nil) {
+    /// Copies a CGImage and optional raw PNG data to the pasteboard (the general system one by default).
+    public func copyToPasteboard(image: CGImage, pngData: Data? = nil, fileURL: URL? = nil, pasteboard: NSPasteboard = .general) {
         lock.lock()
         defer { lock.unlock() }
 
         // PNG (when not already encoded) and TIFF are produced only if something pastes
-        LazyImagePasteboard.write(image: image, pngData: pngData)
+        LazyImagePasteboard.write(image: image, pngData: pngData, to: pasteboard)
     }
 
     // MARK: - Reveal & Latest File Resolution
 
     /// Resolves the latest screenshot file URL, either from in-memory tracking or by inspecting the target directory.
     public func resolveLatestScreenshotURL(directoryURL: URL? = nil) -> URL? {
-        if let latest = latestSavedURL, FileManager.default.fileExists(atPath: latest.path) {
-            return latest
-        }
+        return existingLatestSavedURL ?? rescanLatestScreenshot(directoryURL: directoryURL)
+    }
 
+    /// The remembered latest save, while its file still exists
+    private var existingLatestSavedURL: URL? {
+        guard let latest = latestSavedURL, FileManager.default.fileExists(atPath: latest.path) else {
+            return nil
+        }
+        return latest
+    }
+
+    /// Scans the directory (the save directory by default) for the newest screenshot and remembers it
+    private func rescanLatestScreenshot(directoryURL: URL?) -> URL? {
         guard let newest = Self.newestScreenshot(in: directoryURL ?? AppSettings.shared.resolvedSaveDirectoryURL) else {
             return nil
         }
@@ -213,11 +222,14 @@ public final class SaveService {
 
     /// Reveals the latest screenshot in macOS Finder, selecting the file.
     @discardableResult
-    public func revealLatestScreenshot(directoryURL: URL? = nil) -> Bool {
+    public func revealLatestScreenshot(
+        directoryURL: URL? = nil,
+        reveal: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+    ) -> Bool {
         guard let url = resolveLatestScreenshotURL(directoryURL: directoryURL) else {
             return false
         }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        reveal([url])
         return true
     }
 }
