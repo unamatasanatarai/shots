@@ -182,22 +182,23 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
     /// After a text change, keeps the beak's edge at its outer position and the beak base at the same
     /// fraction along that edge on the same canvas point; the body grows away from the tip, which never moves.
     private func reanchorBody(from oldFrame: CGRect) {
-        let size = bodyRect.size
         let anchor = beakGeometry(in: oldFrame)
-        let center = anchor.baseCenter
-        var newOrigin = origin
-        switch anchor.edge {
-        case .top, .bottom:
-            let t = (center.x - oldFrame.minX) / oldFrame.width
-            newOrigin.x = center.x - t * size.width
-            newOrigin.y = anchor.edge == .bottom ? oldFrame.maxY - size.height : oldFrame.minY
-        case .left, .right:
-            let t = (center.y - oldFrame.minY) / oldFrame.height
-            newOrigin.y = center.y - t * size.height
-            newOrigin.x = anchor.edge == .right ? oldFrame.maxX - size.width : oldFrame.minX
-        }
+        let newOrigin = Self.reanchoredOrigin(edge: anchor.edge, baseCenter: anchor.baseCenter, oldFrame: oldFrame, newSize: bodyRect.size)
         if newOrigin != origin {
             origin = newOrigin
+        }
+    }
+
+    /// The origin of a body of `newSize` whose `edge` stays where it was on `oldFrame`, with the beak base
+    /// (at `baseCenter`) at the same fraction along that edge
+    private static func reanchoredOrigin(edge: Edge, baseCenter center: CGPoint, oldFrame: CGRect, newSize size: CGSize) -> CGPoint {
+        switch edge {
+        case .top, .bottom:
+            let t = (center.x - oldFrame.minX) / oldFrame.width
+            return CGPoint(x: center.x - t * size.width, y: edge == .bottom ? oldFrame.maxY - size.height : oldFrame.minY)
+        case .left, .right:
+            let t = (center.y - oldFrame.minY) / oldFrame.height
+            return CGPoint(x: edge == .right ? oldFrame.maxX - size.width : oldFrame.minX, y: center.y - t * size.height)
         }
     }
 
@@ -236,20 +237,7 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
         let t1 = CGPoint(x: tipU + capPerp.x * capR, y: tipV + capPerp.y * capR)
         let t2 = CGPoint(x: tipU - capPerp.x * capR, y: tipV - capPerp.y * capR)
 
-        // Shoulder control points hug the edge (tangent-continuous fillet); the side trailing the tip
-        // hugs longer so long tails sweep out of the body. Three cases: tip ahead of, behind, or within the base.
-        let lead1: CGFloat
-        let lead2: CGFloat
-        if tipU > b2 {
-            lead1 = fillet + min(base, 0.22 * (tipU - b1))
-            lead2 = fillet
-        } else if tipU < b1 {
-            lead1 = fillet
-            lead2 = fillet + min(base, 0.22 * (b2 - tipU))
-        } else {
-            lead1 = fillet + 0.25 * (tipU - b1)
-            lead2 = fillet + 0.25 * (b2 - tipU)
-        }
+        let (lead1, lead2) = Self.shoulderLeads(tipU: tipU, b1: b1, b2: b2, base: base, fillet: fillet)
         // Tip-side control points sit on the base-to-tip chords, keeping the taper straight near the tip
         let chordPull: CGFloat = 0.4
         let c1 = CGPoint(x: s1 + lead1, y: 0)
@@ -277,6 +265,18 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
 
         _cachedPath = path
         return path
+    }
+
+    /// Shoulder control points hug the edge (tangent-continuous fillet); the side trailing the tip
+    /// hugs longer so long tails sweep out of the body. Three cases: tip ahead of, behind, or within the base b1...b2.
+    static func shoulderLeads(tipU: CGFloat, b1: CGFloat, b2: CGFloat, base: CGFloat, fillet: CGFloat) -> (CGFloat, CGFloat) {
+        if tipU > b2 {
+            return (fillet + min(base, 0.22 * (tipU - b1)), fillet)
+        }
+        if tipU < b1 {
+            return (fillet, fillet + min(base, 0.22 * (b2 - tipU)))
+        }
+        return (fillet + 0.25 * (tipU - b1), fillet + 0.25 * (b2 - tipU))
     }
 
     // MARK: - AnnotationLayer
@@ -325,22 +325,23 @@ public final class CalloutLayer: AnnotationLayer, TextEditableLayer {
             tailTip = point
             return
         }
-        // A tip inside the body is pushed out past the nearest edge
-        let gap = CalloutLayer.minBeakLength
+        tailTip = Self.tipPushedOut(of: frame, from: point, gap: CalloutLayer.minBeakLength)
+    }
+
+    /// A tip inside the body is pushed out past the nearest edge (bottom, then top, then left win ties), `gap` beyond it
+    static func tipPushedOut(of frame: CGRect, from point: CGPoint, gap: CGFloat) -> CGPoint {
         let toLeft = point.x - frame.minX
         let toRight = frame.maxX - point.x
         let toTop = point.y - frame.minY
         let toBottom = frame.maxY - point.y
         let nearest = min(toLeft, toRight, toTop, toBottom)
         if nearest == toBottom {
-            tailTip = CGPoint(x: point.x, y: frame.maxY + gap)
-        } else if nearest == toTop {
-            tailTip = CGPoint(x: point.x, y: frame.minY - gap)
-        } else if nearest == toLeft {
-            tailTip = CGPoint(x: frame.minX - gap, y: point.y)
-        } else {
-            tailTip = CGPoint(x: frame.maxX + gap, y: point.y)
+            return CGPoint(x: point.x, y: frame.maxY + gap)
         }
+        if nearest == toTop {
+            return CGPoint(x: point.x, y: frame.minY - gap)
+        }
+        return nearest == toLeft ? CGPoint(x: frame.minX - gap, y: point.y) : CGPoint(x: frame.maxX + gap, y: point.y)
     }
 
     public func draw(in context: CGContext, scale: CGFloat) {

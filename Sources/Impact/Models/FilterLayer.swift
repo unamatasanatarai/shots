@@ -74,16 +74,8 @@ public final class FilterLayer: AnnotationLayer {
     /// The hollow center returns nil to prevent moving by grabbing the center.
     public func rectIndex(at point: CGPoint) -> Int? {
         let catchment: CGFloat = max(10.0, strokeWidth + 6.0)
-        for (idx, r) in rects.enumerated().reversed() {
-            let outer = r.standardized.insetBy(dx: -catchment, dy: -catchment)
-            let inner = r.standardized.insetBy(dx: catchment, dy: catchment)
-            if inner.width <= 0 || inner.height <= 0 {
-                if outer.contains(point) { return idx }
-            } else {
-                if outer.contains(point) && !inner.contains(point) {
-                    return idx
-                }
-            }
+        for (idx, r) in rects.enumerated().reversed() where ringContains(r, point: point, catchment: catchment) {
+            return idx
         }
         return nil
     }
@@ -161,36 +153,32 @@ public final class FilterLayer: AnnotationLayer {
     public func updateHandle(index: Int, to point: CGPoint) {
         let handlesPerRect = 8
         let rectIndex = index / handlesPerRect
-        let subIndex = index % handlesPerRect
         guard rectIndex < rects.count else { return }
+        rects[rectIndex] = Self.resized(rects[rectIndex], handle: index % handlesPerRect, to: point)
+    }
 
-        let initRect = rects[rectIndex]
-
-        let oppX: CGFloat
-        let oppY: CGFloat
+    /// The corner opposite handle `subIndex` (0 top-left, clockwise to 7 mid-left), which stays put while resizing
+    static func anchorCorner(of rect: CGRect, handle subIndex: Int) -> CGPoint {
         switch subIndex {
-        case 0, 1: oppX = initRect.maxX; oppY = initRect.maxY
-        case 2, 3: oppX = initRect.minX; oppY = initRect.maxY
-        case 4, 5: oppX = initRect.minX; oppY = initRect.minY
-        case 6, 7: oppX = initRect.maxX; oppY = initRect.minY
-        default: oppX = initRect.maxX; oppY = initRect.maxY
+        case 2, 3: return CGPoint(x: rect.minX, y: rect.maxY)
+        case 4, 5: return CGPoint(x: rect.minX, y: rect.minY)
+        case 6, 7: return CGPoint(x: rect.maxX, y: rect.minY)
+        default: return CGPoint(x: rect.maxX, y: rect.maxY) // 0, 1
         }
+    }
 
+    /// `rect` resized by dragging handle `subIndex` to `point`: edge handles change one axis, corners both,
+    /// each changed side at least 4 points long
+    static func resized(_ rect: CGRect, handle subIndex: Int, to point: CGPoint) -> CGRect {
+        let opp = anchorCorner(of: rect, handle: subIndex)
+        let newX = min(point.x, opp.x)
+        let newW = max(4.0, abs(point.x - opp.x))
+        let newY = min(point.y, opp.y)
+        let newH = max(4.0, abs(point.y - opp.y))
         switch subIndex {
-        case 1, 5:
-            let newY = min(point.y, oppY)
-            let newH = max(4.0, abs(point.y - oppY))
-            rects[rectIndex] = CGRect(x: initRect.minX, y: newY, width: initRect.width, height: newH)
-        case 3, 7:
-            let newX = min(point.x, oppX)
-            let newW = max(4.0, abs(point.x - oppX))
-            rects[rectIndex] = CGRect(x: newX, y: initRect.minY, width: newW, height: initRect.height)
-        default:
-            let newX = min(point.x, oppX)
-            let newW = max(4.0, abs(point.x - oppX))
-            let newY = min(point.y, oppY)
-            let newH = max(4.0, abs(point.y - oppY))
-            rects[rectIndex] = CGRect(x: newX, y: newY, width: newW, height: newH)
+        case 1, 5: return CGRect(x: rect.minX, y: newY, width: rect.width, height: newH)
+        case 3, 7: return CGRect(x: newX, y: rect.minY, width: newW, height: rect.height)
+        default: return CGRect(x: newX, y: newY, width: newW, height: newH)
         }
     }
 
@@ -204,10 +192,8 @@ public final class FilterLayer: AnnotationLayer {
             context.setStrokeColor(strokeCGColor)
             context.setLineWidth(strokeWidth)
 
-            for r in rects {
-                guard r.width > 0 && r.height > 0 else { continue }
-                let effectiveRadius = max(0.0, min(cornerRadius, min(r.width / 2.0, r.height / 2.0)))
-                let path = CGPath(roundedRect: r, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
+            // Each outline stroked on its own, so the shadows of overlapping areas do not merge
+            for path in rects.compactMap({ Self.roundedPath($0, cornerRadius: cornerRadius) }) {
                 context.addPath(path)
                 context.strokePath()
             }
@@ -263,11 +249,7 @@ public final class FilterLayer: AnnotationLayer {
     /// Darkens the canvas outside the spotlight holes. Drawn as a path: no canvas-sized mask bitmap.
     private func drawSpotlightMask(canvasBounds: CGRect, in context: CGContext) {
         guard canvasBounds.width > 0 && canvasBounds.height > 0 else { return }
-        let holes: [CGPath] = rects.compactMap { r in
-            guard r.width > 0 && r.height > 0 else { return nil }
-            let effectiveRadius = max(0.0, min(cornerRadius, min(r.width / 2.0, r.height / 2.0)))
-            return CGPath(roundedRect: r, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
-        }
+        let holes = Self.holesPath(rects, cornerRadius: cornerRadius)
 
         context.saveGState()
         context.setFillColor(Self.spotlightDarkMaskColor)
@@ -276,24 +258,38 @@ public final class FilterLayer: AnnotationLayer {
             context.beginTransparencyLayer(in: canvasBounds, auxiliaryInfo: nil)
             context.fill(canvasBounds)
             context.setBlendMode(.clear)
-            for hole in holes {
-                context.addPath(hole)
-            }
+            context.addPath(holes)
             context.fillPath()
             context.endTransparencyLayer()
         } else {
             let path = CGMutablePath()
             path.addRect(canvasBounds)
-            for hole in holes {
-                path.addPath(hole)
-            }
+            path.addPath(holes)
             context.addPath(path)
             context.fillPath(using: .evenOdd)
         }
         context.restoreGState()
     }
 
-    private static func hasOverlap(_ rects: [CGRect]) -> Bool {
+    /// The rounded outline of `r` (radius clamped to half its shorter side); nil for an empty rect
+    static func roundedPath(_ r: CGRect, cornerRadius: CGFloat) -> CGPath? {
+        guard r.width > 0 && r.height > 0 else { return nil }
+        let effectiveRadius = max(0.0, min(cornerRadius, min(r.width / 2.0, r.height / 2.0)))
+        return CGPath(roundedRect: r, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
+    }
+
+    /// The spotlight holes, one rounded subpath per non-empty rect
+    static func holesPath(_ rects: [CGRect], cornerRadius: CGFloat) -> CGPath {
+        let holes = CGMutablePath()
+        for r in rects {
+            if let hole = roundedPath(r, cornerRadius: cornerRadius) {
+                holes.addPath(hole)
+            }
+        }
+        return holes
+    }
+
+    static func hasOverlap(_ rects: [CGRect]) -> Bool {
         guard rects.count > 1 else { return false }
         for i in 0..<(rects.count - 1) {
             for j in (i + 1)..<rects.count where rects[i].intersects(rects[j]) {
@@ -313,79 +309,122 @@ public final class FilterLayer: AnnotationLayer {
     }
 
     private func drawBlurOrPixelate(originalImage: CGImage, canvasBounds: CGRect, in context: CGContext) {
-        let targetRects = isTextOnlyMode && !detectedTextRects.isEmpty ? detectedTextRects : rects
-        guard !targetRects.isEmpty else { return }
-
         let imageBounds = CGRect(x: 0, y: 0, width: CGFloat(originalImage.width), height: CGFloat(originalImage.height))
 
-        for rect in targetRects {
-            let intersect = rect.intersection(imageBounds)
-            guard intersect.width > 2 && intersect.height > 2 else { continue }
-            guard let entry = filteredImage(covering: intersect, of: originalImage, imageBounds: imageBounds) else { continue }
-
-            context.saveGState()
-
-            let effectiveRadius = max(0.0, min(6.0, min(intersect.width / 2.0, intersect.height / 2.0)))
-            let clipPath = CGPath(roundedRect: intersect, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
-            context.addPath(clipPath)
-            context.clip()
-
-            // In CoreGraphics CGImage, row 0 is at the top (y=0), as in canvas coordinates:
-            // the cached rect maps 1:1 onto the canvas. Draw it right-side up in the flipped context.
-            context.translateBy(x: entry.rect.origin.x, y: entry.rect.origin.y + entry.rect.height)
-            context.scaleBy(x: 1.0, y: -1.0)
-            context.interpolationQuality = (filterMode == .pixelate) ? .none : .high
-            context.draw(entry.image, in: CGRect(x: 0, y: 0, width: entry.rect.width, height: entry.rect.height))
-
-            // Blur tool has zero outline. Never outline.
-
-            context.restoreGState()
+        for rect in filterTargetRects {
+            guard let intersect = Self.filterableArea(of: rect, in: imageBounds),
+                  let entry = filteredImage(covering: intersect, of: originalImage, imageBounds: imageBounds) else { continue }
+            drawFiltered(entry, clippedTo: intersect, in: context)
         }
+    }
+
+    /// The areas to filter: the text found inside the rects in text-only mode (once found), else the rects
+    var filterTargetRects: [CGRect] {
+        isTextOnlyMode && !detectedTextRects.isEmpty ? detectedTextRects : rects
+    }
+
+    /// The part of `rect` inside the image; nil when it is too thin (2 points or less) to filter
+    static func filterableArea(of rect: CGRect, in imageBounds: CGRect) -> CGRect? {
+        let intersect = rect.intersection(imageBounds)
+        guard intersect.width > 2 && intersect.height > 2 else { return nil }
+        return intersect
+    }
+
+    /// Draws a cached filter result clipped to the rounded `area`
+    private func drawFiltered(_ entry: FilterCacheEntry, clippedTo area: CGRect, in context: CGContext) {
+        context.saveGState()
+
+        let effectiveRadius = max(0.0, min(6.0, min(area.width / 2.0, area.height / 2.0)))
+        let clipPath = CGPath(roundedRect: area, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
+        context.addPath(clipPath)
+        context.clip()
+
+        // In CoreGraphics CGImage, row 0 is at the top (y=0), as in canvas coordinates:
+        // the cached rect maps 1:1 onto the canvas. Draw it right-side up in the flipped context.
+        context.translateBy(x: entry.rect.origin.x, y: entry.rect.origin.y + entry.rect.height)
+        context.scaleBy(x: 1.0, y: -1.0)
+        context.interpolationQuality = (filterMode == .pixelate) ? .none : .high
+        context.draw(entry.image, in: CGRect(x: 0, y: 0, width: entry.rect.width, height: entry.rect.height))
+
+        // Blur tool has zero outline. Never outline.
+
+        context.restoreGState()
     }
 
     /// Returns a cached filtered image whose rect contains `area`, filtering a padded rect on a miss
     private func filteredImage(covering area: CGRect, of originalImage: CGImage, imageBounds: CGRect) -> FilterCacheEntry? {
-        if let hit = filterCache.lastIndex(where: { $0.source === originalImage && $0.mode == filterMode && $0.intensity == intensity && $0.rect.contains(area) }) {
-            let entry = filterCache.remove(at: hit)
-            filterCache.append(entry)
-            return entry
-        }
+        if let hit = takeCachedEntry(covering: area, of: originalImage) { return hit }
 
-        let margin = max(32.0, min(area.width, area.height) * 0.15)
-        let padded = area.insetBy(dx: -margin, dy: -margin).intersection(imageBounds).integral.intersection(imageBounds)
-        guard padded.width >= 1, padded.height >= 1, let crop = originalImage.cropping(to: padded) else { return nil }
-        let colorSpace = originalImage.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? Self.colorSpaceSRGB
-
-        let filtered: CGImage?
-        if filterMode == .pixelate {
-            // Mosaic pixelation: downscale cropped region then upscale with nearest neighbor
-            let factor = max(4.0, intensity)
-            filtered = Self.downscale(crop, width: max(1, Int(padded.width / factor)), height: max(1, Int(padded.height / factor)), colorSpace: colorSpace, quality: .none)
-        } else {
-            // Gaussian blur using CoreImage, with a downscale/upscale fallback
-            let ciImage = CIImage(cgImage: crop).clampedToExtent()
-            if let blurFilter = CIFilter(name: "CIGaussianBlur") {
-                blurFilter.setValue(ciImage, forKey: kCIInputImageKey)
-                blurFilter.setValue(max(2.0, intensity), forKey: kCIInputRadiusKey)
-                filtered = blurFilter.outputImage.flatMap {
-                    Self.sharedCIContext.createCGImage($0, from: CGRect(x: 0, y: 0, width: padded.width, height: padded.height))
-                } ?? Self.downscale(crop, width: max(1, Int(padded.width / 8.0)), height: max(1, Int(padded.height / 8.0)), colorSpace: colorSpace, quality: .low)
-            } else {
-                filtered = Self.downscale(crop, width: max(1, Int(padded.width / 8.0)), height: max(1, Int(padded.height / 8.0)), colorSpace: colorSpace, quality: .low)
-            }
-        }
-        guard let image = filtered else { return nil }
+        let padded = Self.paddedFilterRect(around: area, in: imageBounds)
+        guard let crop = Self.crop(originalImage, to: padded),
+              let image = filtered(crop, size: padded.size, colorSpace: Self.workingColorSpace(of: originalImage)) else { return nil }
 
         let entry = FilterCacheEntry(rect: padded, mode: filterMode, intensity: intensity, source: originalImage, image: image)
-        // A newer result covering an older one makes it useless; then keep the total within a byte budget
-        // (8 entries of a large blur on a Retina capture could otherwise hold hundreds of MB)
+        storeInCache(entry)
+        return entry
+    }
+
+    /// The most recent cached result for this image, mode and intensity whose rect contains `area`, moved to the
+    /// back of the cache (most recently used)
+    private func takeCachedEntry(covering area: CGRect, of originalImage: CGImage) -> FilterCacheEntry? {
+        guard let hit = filterCache.lastIndex(where: { $0.source === originalImage && $0.mode == filterMode && $0.intensity == intensity && $0.rect.contains(area) }) else {
+            return nil
+        }
+        let entry = filterCache.remove(at: hit)
+        filterCache.append(entry)
+        return entry
+    }
+
+    /// Adds a result: a newer result covering an older one makes it useless; then keeps the total within a
+    /// byte budget (8 entries of a large blur on a Retina capture could otherwise hold hundreds of MB)
+    private func storeInCache(_ entry: FilterCacheEntry) {
         filterCache.removeAll { $0.source === entry.source && $0.mode == entry.mode && $0.intensity == entry.intensity && entry.rect.contains($0.rect) }
         filterCache.append(entry)
-        while filterCache.count > Self.filterCacheLimit
-                || (filterCache.count > 1 && filterCache.reduce(0, { $0 + $1.image.bytesPerRow * $1.image.height }) > Self.filterCacheByteBudget) {
+        while filterCache.count > Self.filterCacheLimit || (filterCache.count > 1 && cachedFilterBytes > Self.filterCacheByteBudget) {
             filterCache.removeFirst()
         }
-        return entry
+    }
+
+    /// `area` grown by a margin (so small moves and resizes reuse the result), in whole pixels inside the image
+    static func paddedFilterRect(around area: CGRect, in imageBounds: CGRect) -> CGRect {
+        let margin = max(32.0, min(area.width, area.height) * 0.15)
+        return area.insetBy(dx: -margin, dy: -margin).intersection(imageBounds).integral.intersection(imageBounds)
+    }
+
+    /// The pixels of `image` in `rect`; nil when the rect is less than a pixel either way
+    static func crop(_ image: CGImage, to rect: CGRect) -> CGImage? {
+        guard rect.width >= 1, rect.height >= 1 else { return nil }
+        return image.cropping(to: rect)
+    }
+
+    /// The image's own RGB color space, else sRGB
+    static func workingColorSpace(of image: CGImage) -> CGColorSpace {
+        image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? colorSpaceSRGB
+    }
+
+    /// The filtered crop at `size`: pixelated or blurred
+    private func filtered(_ crop: CGImage, size: CGSize, colorSpace: CGColorSpace) -> CGImage? {
+        filterMode == .pixelate
+            ? Self.pixelated(crop, size: size, blockSize: max(4.0, intensity), colorSpace: colorSpace)
+            : Self.blurred(crop, size: size, radius: max(2.0, intensity), colorSpace: colorSpace)
+    }
+
+    /// Mosaic pixelation: the crop downscaled by `blockSize` (drawn back up with nearest neighbor)
+    static func pixelated(_ crop: CGImage, size: CGSize, blockSize: CGFloat, colorSpace: CGColorSpace) -> CGImage? {
+        downscale(crop, width: max(1, Int(size.width / blockSize)), height: max(1, Int(size.height / blockSize)), colorSpace: colorSpace, quality: .none)
+    }
+
+    /// Gaussian blur using CoreImage, with a downscale/upscale fallback
+    static func blurred(_ crop: CGImage, size: CGSize, radius: CGFloat, colorSpace: CGColorSpace) -> CGImage? {
+        if let blurFilter = CIFilter(name: "CIGaussianBlur") {
+            blurFilter.setValue(CIImage(cgImage: crop).clampedToExtent(), forKey: kCIInputImageKey)
+            blurFilter.setValue(radius, forKey: kCIInputRadiusKey)
+            if let output = blurFilter.outputImage,
+               let image = sharedCIContext.createCGImage(output, from: CGRect(x: 0, y: 0, width: size.width, height: size.height)) {
+                return image
+            }
+        }
+        return downscale(crop, width: max(1, Int(size.width / 8.0)), height: max(1, Int(size.height / 8.0)), colorSpace: colorSpace, quality: .low)
     }
 
     private static func downscale(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace, quality: CGInterpolationQuality) -> CGImage? {
@@ -413,35 +452,14 @@ public final class FilterLayer: AnnotationLayer {
 
         // Read on the calling (main) thread: the rects may change while recognition runs
         let areaRects = rects
+        let imageSize = CGSize(width: image.width, height: image.height)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let request = VNRecognizeTextRequest { request, error in
-                guard let observations = request.results as? [VNRecognizedTextObservation], error == nil else {
-                    DispatchQueue.main.async { completion() }
-                    return
-                }
-
-                let imgW = CGFloat(image.width)
-                let imgH = CGFloat(image.height)
-                var detected: [CGRect] = []
-
-                for obs in observations {
-                    let box = obs.boundingBox
-                    // Convert normalized bottom-left coordinates to image pixels
-                    let textRect = CGRect(
-                        x: box.minX * imgW,
-                        y: (1.0 - box.maxY) * imgH,
-                        width: box.width * imgW,
-                        height: box.height * imgH
-                    )
-                    // Check if inside any of our filter rectangles
-                    if areaRects.contains(where: { $0.intersects(textRect) }) {
-                        detected.append(textRect)
-                    }
-                }
-
+                // nil on failure: the text found before is kept
+                let detected = FilterLayer.detectedTextRects(from: request, error: error, imageSize: imageSize, within: areaRects)
                 DispatchQueue.main.async {
-                    self.detectedTextRects = detected
+                    if let detected = detected { self.detectedTextRects = detected }
                     completion()
                 }
             }
@@ -452,6 +470,30 @@ public final class FilterLayer: AnnotationLayer {
             let handler = VNImageRequestHandler(cgImage: image, options: [:])
             try? handler.perform([request])
         }
+    }
+
+    /// The recognized text rects (image pixels) that touch `areas`; nil when recognition failed
+    static func detectedTextRects(from request: VNRequest, error: Error?, imageSize: CGSize, within areas: [CGRect]) -> [CGRect]? {
+        guard let observations = request.results as? [VNRecognizedTextObservation], error == nil else { return nil }
+        return textRects(normalizedBoxes: observations.map { $0.boundingBox }, imageSize: imageSize, within: areas)
+    }
+
+    /// Vision's normalized bottom-left boxes converted to image pixels (top-left origin), keeping those that
+    /// touch any of `areas`
+    static func textRects(normalizedBoxes boxes: [CGRect], imageSize: CGSize, within areas: [CGRect]) -> [CGRect] {
+        var detected: [CGRect] = []
+        for box in boxes {
+            let textRect = CGRect(
+                x: box.minX * imageSize.width,
+                y: (1.0 - box.maxY) * imageSize.height,
+                width: box.width * imageSize.width,
+                height: box.height * imageSize.height
+            )
+            if areas.contains(where: { $0.intersects(textRect) }) {
+                detected.append(textRect)
+            }
+        }
+        return detected
     }
 
     public func clone(withID newID: UUID) -> AnnotationLayer {

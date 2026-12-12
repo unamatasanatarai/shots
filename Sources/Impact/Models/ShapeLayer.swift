@@ -14,6 +14,35 @@ public enum LineStyle: String, Codable {
     case dotted
 }
 
+// MARK: - Handle Geometry
+
+/// Which sides of a rect a resize handle drags: x and y, -1 the min side, 1 the max side, 0 neither
+typealias ShapeHandleSides = (x: Int, y: Int)
+/// One axis of a rect: its min and max coordinates (unordered while dragging)
+typealias ShapeSpan = (lo: CGFloat, hi: CGFloat)
+
+/// The span lo...hi with its min side (side < 0) or max side (side > 0) moved to `v`; side 0 leaves it
+func draggedSpan(_ lo: CGFloat, _ hi: CGFloat, side: Int, to v: CGFloat) -> ShapeSpan {
+    if side < 0 { return (v, hi) }
+    return side > 0 ? (lo, v) : (lo, hi)
+}
+
+/// A span of `length` around the center of `span`
+func centeredSpan(_ span: ShapeSpan, length: CGFloat) -> ShapeSpan {
+    let center = (span.lo + span.hi) / 2.0
+    return (center - length / 2.0, center + length / 2.0)
+}
+
+/// The normalized rect of two spans, at least 4 points each way
+func spanRect(_ xs: ShapeSpan, _ ys: ShapeSpan) -> CGRect {
+    CGRect(
+        x: min(xs.lo, xs.hi),
+        y: min(ys.lo, ys.hi),
+        width: max(abs(xs.hi - xs.lo), 4.0),
+        height: max(abs(ys.hi - ys.lo), 4.0)
+    )
+}
+
 // MARK: - Rectangle Layer
 
 public final class RectangleLayer: AnnotationLayer {
@@ -64,16 +93,11 @@ public final class RectangleLayer: AnnotationLayer {
 
     public func contains(point: CGPoint) -> Bool {
         guard getBoundingBox().contains(point) else { return false }
-        if fillStyle == .solid || fillStyle == .striped {
+        // Solid and striped shapes are grabbable anywhere inside; outlines only near the border
+        if fillStyle != .outline {
             return rect.standardized.contains(point)
         }
-        let catchment: CGFloat = max(10.0, strokeWidth + 6.0)
-        let outer = rect.standardized.insetBy(dx: -catchment, dy: -catchment)
-        let inner = rect.standardized.insetBy(dx: catchment, dy: catchment)
-        if inner.width <= 0 || inner.height <= 0 {
-            return outer.contains(point)
-        }
-        return outer.contains(point) && !inner.contains(point)
+        return ringContains(rect, point: point, catchment: max(10.0, strokeWidth + 6.0))
     }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
@@ -114,30 +138,21 @@ public final class RectangleLayer: AnnotationLayer {
         _cachedBoundingBox = nil
     }
 
+    /// The sides each handle drags (see `getHandlePoints`): x and y, -1 the min side, 1 the max side, 0 neither
+    static let handleSides: [ShapeHandleSides] = [
+        (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)
+    ]
+
+    /// `rect` with the sides of handle `index` dragged to `point`, normalized and at least 4 points each way
+    static func resizedRect(_ rect: CGRect, handle index: Int, to point: CGPoint) -> CGRect {
+        let sides: ShapeHandleSides = handleSides.indices.contains(index) ? handleSides[index] : (0, 0)
+        let xs = draggedSpan(rect.minX, rect.maxX, side: sides.x, to: point.x)
+        let ys = draggedSpan(rect.minY, rect.maxY, side: sides.y, to: point.y)
+        return spanRect(xs, ys)
+    }
+
     public func updateHandle(index: Int, to point: CGPoint) {
-        var minX = rect.minX
-        var maxX = rect.maxX
-        var minY = rect.minY
-        var maxY = rect.maxY
-
-        switch index {
-        case 0: minX = point.x; minY = point.y
-        case 1: minY = point.y
-        case 2: maxX = point.x; minY = point.y
-        case 3: maxX = point.x
-        case 4: maxX = point.x; maxY = point.y
-        case 5: maxY = point.y
-        case 6: minX = point.x; maxY = point.y
-        case 7: minX = point.x
-        default: break
-        }
-
-        rect = CGRect(
-            x: min(minX, maxX),
-            y: min(minY, maxY),
-            width: max(abs(maxX - minX), 4.0),
-            height: max(abs(maxY - minY), 4.0)
-        )
+        rect = Self.resizedRect(rect, handle: index, to: point)
         _cachedBoundingBox = nil
     }
 
@@ -260,36 +275,32 @@ public final class EllipseLayer: AnnotationLayer {
         guard getBoundingBox().contains(point) else { return false }
         let stdRect = rect.standardized
         guard stdRect.width > 0 && stdRect.height > 0 else { return false }
-        let cx = stdRect.midX
-        let cy = stdRect.midY
-        let dx = point.x - cx
-        let dy = point.y - cy
+        let dx = point.x - stdRect.midX
+        let dy = point.y - stdRect.midY
+        let rx = stdRect.width / 2.0
+        let ry = stdRect.height / 2.0
 
-        if fillStyle == .solid || fillStyle == .striped {
-            let rx = stdRect.width / 2.0
-            let ry = stdRect.height / 2.0
-            let nx = dx / rx
-            let ny = dy / ry
-            return (nx * nx + ny * ny) <= 1.0
+        if fillStyle != .outline {
+            return Self.ellipseValue(dx: dx, dy: dy, rx: rx, ry: ry) <= 1.0
         }
-
         // Outline oval: drag only from edge plus margin (catchment), never from the middle
-        let catchment: CGFloat = max(10.0, strokeWidth + 6.0)
-        let rxOuter = stdRect.width / 2.0 + catchment
-        let ryOuter = stdRect.height / 2.0 + catchment
-        let rxInner = stdRect.width / 2.0 - catchment
-        let ryInner = stdRect.height / 2.0 - catchment
+        return Self.ellipseRingContains(dx: dx, dy: dy, rx: rx, ry: ry, catchment: max(10.0, strokeWidth + 6.0))
+    }
 
-        let nxOuter = dx / rxOuter
-        let nyOuter = dy / ryOuter
-        let valOuter = nxOuter * nxOuter + nyOuter * nyOuter
-        if rxInner <= 0 || ryInner <= 0 {
-            return valOuter <= 1.0
-        }
-        let nxInner = dx / rxInner
-        let nyInner = dy / ryInner
-        let valInner = nxInner * nxInner + nyInner * nyInner
-        return valOuter <= 1.0 && valInner > 1.0
+    /// (dx/rx)² + (dy/ry)²: at most 1 inside the ellipse with radii rx, ry
+    static func ellipseValue(dx: CGFloat, dy: CGFloat, rx: CGFloat, ry: CGFloat) -> CGFloat {
+        let nx = dx / rx
+        let ny = dy / ry
+        return nx * nx + ny * ny
+    }
+
+    /// True within `catchment` of the ellipse outline; an ellipse too small for a hollow center counts as a whole
+    static func ellipseRingContains(dx: CGFloat, dy: CGFloat, rx: CGFloat, ry: CGFloat, catchment: CGFloat) -> Bool {
+        let insideOuter = ellipseValue(dx: dx, dy: dy, rx: rx + catchment, ry: ry + catchment) <= 1.0
+        let rxInner = rx - catchment
+        let ryInner = ry - catchment
+        guard rxInner > 0 && ryInner > 0 else { return insideOuter }
+        return insideOuter && ellipseValue(dx: dx, dy: dy, rx: rxInner, ry: ryInner) > 1.0
     }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
@@ -324,55 +335,31 @@ public final class EllipseLayer: AnnotationLayer {
         _cachedBoundingBox = nil
     }
 
-    public func updateHandle(index: Int, to point: CGPoint) {
-        var minX = rect.minX
-        var maxX = rect.maxX
-        var minY = rect.minY
-        var maxY = rect.maxY
+    /// The side each handle drags (top, right, bottom, left center): x and y, -1 the min side, 1 the max side
+    static let handleSides: [ShapeHandleSides] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
 
-        switch index {
-        case 0: // 0: Top-Center: vertical
-            minY = point.y
-            if isPerfectCircle {
-                let h = abs(maxY - minY)
-                let cx = (minX + maxX) / 2.0
-                minX = cx - h / 2.0
-                maxX = cx + h / 2.0
-            }
-        case 1: // 1: Right-Center: horizontal
-            maxX = point.x
-            if isPerfectCircle {
-                let w = abs(maxX - minX)
-                let cy = (minY + maxY) / 2.0
-                minY = cy - w / 2.0
-                maxY = cy + w / 2.0
-            }
-        case 2: // 2: Bottom-Center: vertical
-            maxY = point.y
-            if isPerfectCircle {
-                let h = abs(maxY - minY)
-                let cx = (minX + maxX) / 2.0
-                minX = cx - h / 2.0
-                maxX = cx + h / 2.0
-            }
-        case 3: // 3: Left-Center: horizontal
-            minX = point.x
-            if isPerfectCircle {
-                let w = abs(maxX - minX)
-                let cy = (minY + maxY) / 2.0
-                minY = cy - w / 2.0
-                maxY = cy + w / 2.0
-            }
-        default:
-            break
+    /// `rect` with the side of handle `index` dragged to `point`. A perfect circle keeps the other axis
+    /// centered and as long as the dragged one.
+    static func resizedRect(_ rect: CGRect, handle index: Int, to point: CGPoint, perfectCircle: Bool) -> CGRect {
+        let sides: ShapeHandleSides = handleSides.indices.contains(index) ? handleSides[index] : (0, 0)
+        var xs = draggedSpan(rect.minX, rect.maxX, side: sides.x, to: point.x)
+        var ys = draggedSpan(rect.minY, rect.maxY, side: sides.y, to: point.y)
+        if perfectCircle {
+            (xs, ys) = circleSpans(xs, ys, sides: sides)
         }
+        return spanRect(xs, ys)
+    }
 
-        rect = CGRect(
-            x: min(minX, maxX),
-            y: min(minY, maxY),
-            width: max(abs(maxX - minX), 4.0),
-            height: max(abs(maxY - minY), 4.0)
-        )
+    /// Makes the undragged axis as long as the dragged one, around its own center
+    static func circleSpans(_ xs: ShapeSpan, _ ys: ShapeSpan, sides: ShapeHandleSides) -> (ShapeSpan, ShapeSpan) {
+        if sides.y != 0 {
+            return (centeredSpan(xs, length: abs(ys.hi - ys.lo)), ys)
+        }
+        return sides.x != 0 ? (xs, centeredSpan(ys, length: abs(xs.hi - xs.lo))) : (xs, ys)
+    }
+
+    public func updateHandle(index: Int, to point: CGPoint) {
+        rect = Self.resizedRect(rect, handle: index, to: point, perfectCircle: isPerfectCircle)
         _cachedBoundingBox = nil
     }
 

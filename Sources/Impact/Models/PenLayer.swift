@@ -23,13 +23,14 @@ struct SmoothedStrokePath {
             path.addLine(to: points[1])
             return path
         }
-        if curve == nil || curvePointCount > points.count {
-            let fresh = CGMutablePath()
-            fresh.move(to: points[0])
-            curve = fresh
-            curvePointCount = 1
-        }
-        guard let curve = curve else { return path }
+        path.addPath(extendedCurve(through: points))
+        path.addLine(to: points[points.count - 1])
+        return path
+    }
+
+    /// The cached curve extended with the points added since the last call
+    private mutating func extendedCurve(through points: [CGPoint]) -> CGMutablePath {
+        let curve = reusableCurve(startingAt: points[0], pointCount: points.count)
         for i in curvePointCount..<points.count {
             let mid = CGPoint(
                 x: (points[i - 1].x + points[i].x) / 2.0,
@@ -38,15 +39,71 @@ struct SmoothedStrokePath {
             curve.addQuadCurve(to: mid, control: points[i - 1])
         }
         curvePointCount = points.count
-        path.addPath(curve)
-        path.addLine(to: points[points.count - 1])
-        return path
+        return curve
+    }
+
+    /// The cached curve, or a fresh one from `start` when there is none or the stroke lost points
+    private mutating func reusableCurve(startingAt start: CGPoint, pointCount: Int) -> CGMutablePath {
+        if let curve = curve, curvePointCount <= pointCount { return curve }
+        let fresh = CGMutablePath()
+        fresh.move(to: start)
+        curve = fresh
+        curvePointCount = 1
+        return fresh
     }
 
     mutating func translate(by delta: CGPoint) {
         guard let current = curve else { return }
         var transform = CGAffineTransform(translationX: delta.x, y: delta.y)
         curve = current.mutableCopy(using: &transform)
+    }
+}
+
+// MARK: - Stroke Geometry
+
+/// Hit testing and bounds shared by the freehand pen and the highlighter
+enum StrokeGeometry {
+    /// The bounds of `points` grown by `padding` on every side; nil without points
+    static func bounds(of points: [CGPoint], padding pad: CGFloat) -> CGRect? {
+        guard let first = points.first else { return nil }
+        var minX = first.x, maxX = first.x
+        var minY = first.y, maxY = first.y
+        for p in points {
+            minX = min(minX, p.x)
+            maxX = max(maxX, p.x)
+            minY = min(minY, p.y)
+            maxY = max(maxY, p.y)
+        }
+        return CGRect(x: minX - pad, y: minY - pad, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
+    }
+
+    /// Squared distance from `point` to the segment a-b (to a when the segment is degenerate)
+    static func segmentDistanceSq(from point: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        if lenSq < 0.001 {
+            let px = point.x - a.x
+            let py = point.y - a.y
+            return px * px + py * py
+        }
+        let t = max(0, min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lenSq))
+        let px = point.x - (a.x + t * dx)
+        let py = point.y - (a.y + t * dy)
+        return px * px + py * py
+    }
+
+    /// True when `point` is within `threshold` of the polyline through `points` (of the dot when there is one)
+    static func polylineContains(_ points: [CGPoint], point: CGPoint, threshold: CGFloat) -> Bool {
+        guard let first = points.first else { return false }
+        let thresholdSq = threshold * threshold
+        if points.count == 1 {
+            return segmentDistanceSq(from: point, first, first) <= thresholdSq
+        }
+        for i in 0..<(points.count - 1) where segmentDistanceSq(from: point, points[i], points[i + 1]) <= thresholdSq {
+            return true
+        }
+        return false
     }
 }
 
@@ -136,54 +193,15 @@ public final class PenLayer: AnnotationLayer {
 
     public func getBoundingBox() -> CGRect {
         if let cached = _cachedBoundingBox { return cached }
-        guard !points.isEmpty else { return .zero }
-        var minX = points[0].x, maxX = points[0].x
-        var minY = points[0].y, maxY = points[0].y
-        for p in points {
-            if p.x < minX { minX = p.x }
-            else if p.x > maxX { maxX = p.x }
-            if p.y < minY { minY = p.y }
-            else if p.y > maxY { maxY = p.y }
-        }
-        let pad = boundingBoxPadding
-        let box = CGRect(x: minX - pad, y: minY - pad, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
+        guard let box = StrokeGeometry.bounds(of: points, padding: boundingBoxPadding) else { return .zero }
         _cachedBoundingBox = box
         return box
     }
 
     public func contains(point: CGPoint) -> Bool {
-        guard !points.isEmpty else { return false }
+        // No points: the bounding box is empty and contains nothing
         guard getBoundingBox().contains(point) else { return false }
-
-        let threshold = max(strokeWidth / 2.0 + 4.0, 10.0)
-        let thresholdSq = threshold * threshold
-
-        if points.count == 1 {
-            let px = point.x - points[0].x
-            let py = point.y - points[0].y
-            return px * px + py * py <= thresholdSq
-        }
-
-        for i in 0..<(points.count - 1) {
-            let a = points[i]
-            let b = points[i + 1]
-            let dx = b.x - a.x
-            let dy = b.y - a.y
-            let lenSq = dx * dx + dy * dy
-            if lenSq < 0.001 {
-                let px = point.x - a.x
-                let py = point.y - a.y
-                if px * px + py * py <= thresholdSq { return true }
-                continue
-            }
-            let t = max(0, min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lenSq))
-            let projX = a.x + t * dx
-            let projY = a.y + t * dy
-            let px = point.x - projX
-            let py = point.y - projY
-            if px * px + py * py <= thresholdSq { return true }
-        }
-        return false
+        return StrokeGeometry.polylineContains(points, point: point, threshold: max(strokeWidth / 2.0 + 4.0, 10.0))
     }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
@@ -362,54 +380,15 @@ public final class HighlighterLayer: AnnotationLayer {
 
     public func getBoundingBox() -> CGRect {
         if let cached = _cachedBoundingBox { return cached }
-        guard !points.isEmpty else { return .zero }
-        var minX = points[0].x, maxX = points[0].x
-        var minY = points[0].y, maxY = points[0].y
-        for p in points {
-            if p.x < minX { minX = p.x }
-            else if p.x > maxX { maxX = p.x }
-            if p.y < minY { minY = p.y }
-            else if p.y > maxY { maxY = p.y }
-        }
-        let pad = boundingBoxPadding
-        let box = CGRect(x: minX - pad, y: minY - pad, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
+        guard let box = StrokeGeometry.bounds(of: points, padding: boundingBoxPadding) else { return .zero }
         _cachedBoundingBox = box
         return box
     }
 
     public func contains(point: CGPoint) -> Bool {
-        guard !points.isEmpty else { return false }
+        // No points: the bounding box is empty and contains nothing
         guard getBoundingBox().contains(point) else { return false }
-
-        let threshold = strokeWidth / 2.0 + 4.0
-        let thresholdSq = threshold * threshold
-
-        if points.count == 1 {
-            let px = point.x - points[0].x
-            let py = point.y - points[0].y
-            return px * px + py * py <= thresholdSq
-        }
-
-        for i in 0..<(points.count - 1) {
-            let a = points[i]
-            let b = points[i + 1]
-            let dx = b.x - a.x
-            let dy = b.y - a.y
-            let lenSq = dx * dx + dy * dy
-            if lenSq < 0.001 {
-                let px = point.x - a.x
-                let py = point.y - a.y
-                if px * px + py * py <= thresholdSq { return true }
-                continue
-            }
-            let t = max(0, min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lenSq))
-            let projX = a.x + t * dx
-            let projY = a.y + t * dy
-            let px = point.x - projX
-            let py = point.y - projY
-            if px * px + py * py <= thresholdSq { return true }
-        }
-        return false
+        return StrokeGeometry.polylineContains(points, point: point, threshold: strokeWidth / 2.0 + 4.0)
     }
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
@@ -458,29 +437,9 @@ public final class HighlighterLayer: AnnotationLayer {
         guard !points.isEmpty else { return }
         context.saveGState()
 
-        let isWhite: Bool
-        let strokeColor: CGColor
-        if let cachedColor = _cachedStrokeColor, let cachedWhite = _cachedIsWhite {
-            isWhite = cachedWhite
-            strokeColor = cachedColor
-        } else {
-            let (r, g, b) = FastColor.parseRGB(from: color)
-            let white = (r > 0.90 && g > 0.90 && b > 0.90)
-            isWhite = white
-            _cachedIsWhite = white
-            if white {
-                strokeColor = CGColor(srgbRed: r, green: g, blue: b, alpha: 0.55)
-            } else {
-                strokeColor = CGColor(srgbRed: r, green: g, blue: b, alpha: 0.40)
-            }
-            _cachedStrokeColor = strokeColor
-        }
-
-        if isWhite {
-            context.setBlendMode(.normal)
-        } else {
-            context.setBlendMode(.multiply)
-        }
+        let (strokeColor, isWhite) = resolvedStroke()
+        // White would vanish when multiplied: it is painted normally (and more opaque)
+        context.setBlendMode(isWhite ? .normal : .multiply)
 
         if points.count == 1 {
             let p = points[0]
@@ -500,6 +459,25 @@ public final class HighlighterLayer: AnnotationLayer {
         context.strokePath()
 
         context.restoreGState()
+    }
+
+    /// The translucent stroke color and whether the ink is white, cached per color
+    private func resolvedStroke() -> (color: CGColor, isWhite: Bool) {
+        if let cachedColor = _cachedStrokeColor, let cachedWhite = _cachedIsWhite {
+            return (cachedColor, cachedWhite)
+        }
+        let stroke = Self.stroke(forHex: color)
+        _cachedIsWhite = stroke.isWhite
+        _cachedStrokeColor = stroke.color
+        return stroke
+    }
+
+    /// Highlighter ink for `hex`: 40% opaque, or 55% for (near) white, which is drawn without multiply
+    static func stroke(forHex hex: String) -> (color: CGColor, isWhite: Bool) {
+        let (r, g, b) = FastColor.parseRGB(from: hex)
+        let white = (r > 0.90 && g > 0.90 && b > 0.90)
+        let alpha: CGFloat = white ? 0.55 : 0.40
+        return (CGColor(srgbRed: r, green: g, blue: b, alpha: alpha), white)
     }
 
     public func clone(withID newID: UUID) -> AnnotationLayer {
