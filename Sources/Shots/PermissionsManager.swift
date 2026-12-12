@@ -145,14 +145,18 @@ public final class PermissionsManager {
         promptCallCount += 1
         lastPromptedTool = toolName
 
-        NSLog("Shots: Tool usage blocked for '%@'. Both Screen Recording and Accessibility permissions must be granted. (Screen Recording: %d, Accessibility: %d)",
-              toolName, isScreenRecordingGranted ? 1 : 0, isAccessibilityGranted ? 1 : 0)
+        logBlockedTool(toolName)
 
         if showAlerts {
             schedulePermissionsAlert(for: toolName)
         }
 
         return false
+    }
+
+    private func logBlockedTool(_ toolName: String) {
+        NSLog("Shots: Tool usage blocked for '%@'. Both Screen Recording and Accessibility permissions must be granted. (Screen Recording: %d, Accessibility: %d)",
+              toolName, isScreenRecordingGranted ? 1 : 0, isAccessibilityGranted ? 1 : 0)
     }
 
     /// Presents the alert now on the main thread, or hops there first
@@ -225,14 +229,23 @@ public final class PermissionsManager {
 
     /// Quits and reopens Shots (a helper shell waits for this process to exit, then opens the bundle again)
     public func relaunch() {
-        let bundlePath = Bundle.main.bundlePath
-        let pid = ProcessInfo.processInfo.processIdentifier
+        let helper = Self.makeRelaunchHelper(bundlePath: Bundle.main.bundlePath, pid: ProcessInfo.processInfo.processIdentifier)
+        Self.launchRelaunchHelper(helper, run: { try $0.run() }, terminate: { NSApp.terminate(nil) })
+    }
+
+    /// A shell that waits for process `pid` to exit, then opens the bundle at `bundlePath`
+    static func makeRelaunchHelper(bundlePath: String, pid: Int32) -> Process {
         let helper = Process()
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
         helper.arguments = ["-c", "while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done; /usr/bin/open \"$0\"", bundlePath]
+        return helper
+    }
+
+    /// Starts the helper and quits; stays running (and logs) when the helper cannot start
+    static func launchRelaunchHelper(_ helper: Process, run: (Process) throws -> Void, terminate: () -> Void) {
         do {
-            try helper.run()
-            NSApp.terminate(nil)
+            try run(helper)
+            terminate()
         } catch {
             NSLog("Shots: relaunch failed: %@", error.localizedDescription)
         }

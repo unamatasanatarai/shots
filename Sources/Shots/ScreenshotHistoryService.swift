@@ -52,41 +52,17 @@ public final class ScreenshotHistoryService {
         limit: Int = defaultMaxRecentCount,
         directoryURL: URL? = nil
     ) -> [ScreenshotHistoryItem] {
-        let folderURL = directoryURL ?? AppSettings.shared.resolvedSaveDirectoryURL
-
-        guard let fileURLs = try? FileManager.default.contentsOfDirectory(
-            at: folderURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            lock.lock()
-            _recentItems = []
-            lock.unlock()
-            return []
-        }
-
-        let fileMetadata: [(url: URL, modDate: Date)] = fileURLs.compactMap { url in
-            let filename = url.lastPathComponent
-            guard filename.hasPrefix("shot_") else { return nil }
-            let ext = url.pathExtension.lowercased()
-            guard Self.validExtensions.contains(ext) else { return nil }
-            let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
-            return (url, modDate)
-        }
+        let fileMetadata = Self.screenshotEntries(in: directoryURL ?? AppSettings.shared.resolvedSaveDirectoryURL)
 
         let sorted = fileMetadata.sorted { $0.modDate > $1.modDate }
         let clampedLimit = max(1, min(limit, 20))
-        let topSlice = sorted.prefix(clampedLimit)
-
-        var items: [ScreenshotHistoryItem] = []
-        for entry in topSlice {
-            let thumb = generateThumbnail(for: entry.url, maxPixelSize: 36)
-            items.append(ScreenshotHistoryItem(
+        let items = sorted.prefix(clampedLimit).map { entry in
+            ScreenshotHistoryItem(
                 fileURL: entry.url,
                 filename: entry.url.lastPathComponent,
                 modificationDate: entry.modDate,
-                thumbnail: thumb
-            ))
+                thumbnail: generateThumbnail(for: entry.url, maxPixelSize: 36)
+            )
         }
 
         lock.lock()
@@ -95,27 +71,56 @@ public final class ScreenshotHistoryService {
         return items
     }
 
+    /// The shot_*.png/jpg/jpeg files in `folderURL` with their modification dates (empty when unreadable)
+    static func screenshotEntries(in folderURL: URL) -> [(url: URL, modDate: Date)] {
+        guard let fileURLs = try? FileManager.default.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return fileURLs.compactMap(screenshotEntry)
+    }
+
+    /// A shot_*.png/jpg/jpeg file with its modification date (distant past when unknown); nil for other files
+    static func screenshotEntry(_ url: URL) -> (url: URL, modDate: Date)? {
+        guard url.lastPathComponent.hasPrefix("shot_"), validExtensions.contains(url.pathExtension.lowercased()) else {
+            return nil
+        }
+        return (url, modificationDate(of: url, fallback: Date.distantPast))
+    }
+
+    static func modificationDate(of url: URL, fallback: Date) -> Date {
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? fallback
+    }
+
     /// Generates an efficient thumbnail for a file URL using ImageIO with in-memory caching.
     public func generateThumbnail(for url: URL, maxPixelSize: Int = 36) -> NSImage? {
         let key = url as NSURL
         if let cached = thumbnailCache.object(forKey: key) {
             return cached
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return nil
+        let image = Self.makeThumbnail(for: url, maxPixelSize: maxPixelSize)
+        if let image = image {
+            thumbnailCache.setObject(image, forKey: key)
         }
+        return image
+    }
+
+    /// An ImageIO thumbnail of the file, at most `maxPixelSize` on its longer side; nil when it cannot be read
+    static func makeThumbnail(for url: URL, maxPixelSize: Int) -> NSImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
-        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        let image = NSImage(cgImage: cgThumb, size: NSSize(width: maxPixelSize, height: maxPixelSize))
-        thumbnailCache.setObject(image, forKey: key)
-        return image
+        return NSImage(cgImage: cgThumb, size: NSSize(width: maxPixelSize, height: maxPixelSize))
     }
 
     /// Adds a newly captured screenshot directly to the history in memory.
@@ -156,23 +161,33 @@ public final class ScreenshotHistoryService {
         return true
     }
 
-    /// Reads image data from the screenshot URL and copies it to the general pasteboard.
+    /// Reads image data from the screenshot URL and copies it to the pasteboard (the general one by default).
     @discardableResult
-    public func copyScreenshotToClipboard(fileURL: URL) -> Bool {
+    public func copyScreenshotToClipboard(fileURL: URL, to pasteboard: NSPasteboard = .general) -> Bool {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return false
         }
-        // A PNG file already holds the pasteboard's PNG data: no decode, and TIFF only if a paste asks for it
-        if fileURL.pathExtension.lowercased() == "png", let pngData = try? Data(contentsOf: fileURL) {
-            LazyImagePasteboard.write(pngData: pngData) {
-                CGImageSourceCreateWithData(pngData as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
-            }
-            return true
-        }
-        guard let cgImage = Self.decodeImageFile(fileURL) else {
+        return Self.copyPNGFile(fileURL, to: pasteboard) || Self.copyDecodedImage(fileURL, to: pasteboard)
+    }
+
+    /// A PNG file already holds the pasteboard's PNG data: no decode, and TIFF only if a paste asks for it.
+    /// False when the file is not a PNG or cannot be read
+    static func copyPNGFile(_ fileURL: URL, to pasteboard: NSPasteboard) -> Bool {
+        guard fileURL.pathExtension.lowercased() == "png", let pngData = try? Data(contentsOf: fileURL) else {
             return false
         }
-        SaveService.shared.copyToPasteboard(image: cgImage, fileURL: fileURL)
+        LazyImagePasteboard.write(pngData: pngData, to: pasteboard) {
+            CGImageSourceCreateWithData(pngData as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        }
+        return true
+    }
+
+    /// Decodes any image file and copies it; false when it cannot be decoded
+    static func copyDecodedImage(_ fileURL: URL, to pasteboard: NSPasteboard) -> Bool {
+        guard let cgImage = decodeImageFile(fileURL) else {
+            return false
+        }
+        SaveService.shared.copyToPasteboard(image: cgImage, fileURL: fileURL, pasteboard: pasteboard)
         return true
     }
 

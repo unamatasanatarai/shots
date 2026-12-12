@@ -129,12 +129,13 @@ public final class OCRNotificationController {
 
     // MARK: - Helpers
 
-    private func findTargetScreen() -> NSScreen {
-        let mouseLoc = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) {
-            return screen
-        }
-        return NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
+    func findTargetScreen() -> NSScreen {
+        return Self.targetScreen(containing: NSEvent.mouseLocation, in: NSScreen.screens, main: NSScreen.main) ?? NSScreen()
+    }
+
+    /// The screen under `point`, else the main screen, else the first one
+    static func targetScreen(containing point: NSPoint, in screens: [NSScreen], main: NSScreen?) -> NSScreen? {
+        return screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? main ?? screens.first
     }
 
     private static let cachedAppLogo: NSImage? =

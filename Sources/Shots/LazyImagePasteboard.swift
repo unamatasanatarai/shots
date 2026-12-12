@@ -17,7 +17,7 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
     private var pngData: Data?
     private var changeCount = 0
 
-    private init(makeImage: @escaping () -> CGImage?, pngData: Data?) {
+    init(makeImage: @escaping () -> CGImage?, pngData: Data?) {
         self.makeImage = makeImage
         self.pngData = pngData
     }
@@ -48,11 +48,11 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
 
     /// When PNG data is available the provider keeps only that (compressed) data and decodes it for
     /// TIFF requests; the decoded CGImage is retained only when there is nothing encoded to fall back on.
-    public static func write(image: CGImage, pngData: Data? = nil) {
+    public static func write(image: CGImage, pngData: Data? = nil, to pb: NSPasteboard = .general) {
         if let png = pngData {
-            write(pngData: png) { decodeImage(from: png) }
+            write(pngData: png, to: pb) { decodeImage(from: png) }
         } else {
-            write(pngData: nil) { image }
+            write(pngData: nil, to: pb) { image }
         }
     }
 
@@ -73,10 +73,15 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
         pb.setData(png, forType: .png)
     }
 
-    private func data(for type: NSPasteboard.PasteboardType) -> Data? {
+    func data(for type: NSPasteboard.PasteboardType) -> Data? {
         lock.lock()
         defer { lock.unlock() }
         if type == .png, let png = pngData { return png }
+        return render(type)
+    }
+
+    /// Renders the image and encodes it as `type`; the PNG is kept for later requests. Caller holds `lock`
+    private func render(_ type: NSPasteboard.PasteboardType) -> Data? {
         guard let image = makeImage() else { return nil }
         if type == .png {
             pngData = Self.encode(image, as: .png)
