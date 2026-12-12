@@ -102,19 +102,8 @@ public final class RectangleLayer: AnnotationLayer {
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
         guard getBoundingBox().insetBy(dx: -12, dy: -12).contains(point) else { return nil }
-        let handles = getHandlePoints()
-        let hitRadius = max(radius, 10.0)
-        let hitRadiusSq = hitRadius * hitRadius
-
         // Resize only by grabbing the white dots (circular handle points)
-        for (i, hp) in handles.enumerated() {
-            let dx = point.x - hp.x
-            let dy = point.y - hp.y
-            if dx * dx + dy * dy <= hitRadiusSq {
-                return i
-            }
-        }
-        return nil
+        return firstHandle(getHandlePoints(), near: point, radius: max(radius, 10.0))
     }
 
     public func getHandlePoints() -> [CGPoint] {
@@ -166,49 +155,41 @@ public final class RectangleLayer: AnnotationLayer {
 
         let effectiveRadius = max(0.0, min(cornerRadius, min(rect.width / 2.0, rect.height / 2.0)))
         let path = CGPath(roundedRect: rect, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
-        context.addPath(path)
 
-        switch fillStyle {
-        case .outline:
-            context.setStrokeColor(strokeCGColor)
-            context.setLineWidth(strokeWidth)
-            context.strokePath()
-
-        case .solid:
+        if fillStyle == .solid {
+            context.addPath(path)
             context.setFillColor(FastColor.shared.cgColor(hex: color, alpha: 0.25))
             context.fillPath()
-            context.addPath(path)
-            context.setStrokeColor(strokeCGColor)
-            context.setLineWidth(strokeWidth)
-            context.strokePath()
-
-        case .striped:
-            context.saveGState()
-            context.addPath(path)
-            context.clip()
-
-            // Draw diagonal stripes
-            context.setStrokeColor(FastColor.shared.cgColor(hex: color, alpha: 0.35))
-            context.setLineWidth(max(2.0, strokeWidth * 0.75))
-            let spacing: CGFloat = 12.0
-            let start = rect.minX - rect.height
-            let end = rect.maxX + rect.height
-            var x = start
-            while x < end {
-                context.move(to: CGPoint(x: x, y: rect.minY))
-                context.addLine(to: CGPoint(x: x + rect.height, y: rect.maxY))
-                x += spacing
-            }
-            context.strokePath()
-            context.restoreGState()
-
-            // Outer border
-            context.addPath(path)
-            context.setStrokeColor(strokeCGColor)
-            context.setLineWidth(strokeWidth)
-            context.strokePath()
+        } else if fillStyle == .striped {
+            drawStripes(clippedTo: path, in: context)
         }
 
+        // Outer border
+        context.addPath(path)
+        context.setStrokeColor(strokeCGColor)
+        context.setLineWidth(strokeWidth)
+        context.strokePath()
+
+        context.restoreGState()
+    }
+
+    /// Diagonal stripes across `rect`, clipped to `path`
+    private func drawStripes(clippedTo path: CGPath, in context: CGContext) {
+        context.saveGState()
+        context.addPath(path)
+        context.clip()
+
+        context.setStrokeColor(FastColor.shared.cgColor(hex: color, alpha: 0.35))
+        context.setLineWidth(max(2.0, strokeWidth * 0.75))
+        let spacing: CGFloat = 12.0
+        let end = rect.maxX + rect.height
+        var x = rect.minX - rect.height
+        while x < end {
+            context.move(to: CGPoint(x: x, y: rect.minY))
+            context.addLine(to: CGPoint(x: x + rect.height, y: rect.maxY))
+            x += spacing
+        }
+        context.strokePath()
         context.restoreGState()
     }
 
@@ -273,18 +254,24 @@ public final class EllipseLayer: AnnotationLayer {
 
     public func contains(point: CGPoint) -> Bool {
         guard getBoundingBox().contains(point) else { return false }
-        let stdRect = rect.standardized
-        guard stdRect.width > 0 && stdRect.height > 0 else { return false }
-        let dx = point.x - stdRect.midX
-        let dy = point.y - stdRect.midY
-        let rx = stdRect.width / 2.0
-        let ry = stdRect.height / 2.0
+        return Self.ellipseContains(point, in: rect.standardized, filled: fillStyle != .outline, catchment: max(10.0, strokeWidth + 6.0))
+    }
 
-        if fillStyle != .outline {
-            return Self.ellipseValue(dx: dx, dy: dy, rx: rx, ry: ry) <= 1.0
-        }
-        // Outline oval: drag only from edge plus margin (catchment), never from the middle
-        return Self.ellipseRingContains(dx: dx, dy: dy, rx: rx, ry: ry, catchment: max(10.0, strokeWidth + 6.0))
+    /// True inside the ellipse in `rect` when `filled`; else only within `catchment` of its outline, never in the
+    /// middle. An ellipse without area contains nothing.
+    static func ellipseContains(_ point: CGPoint, in rect: CGRect, filled: Bool, catchment: CGFloat) -> Bool {
+        guard hasArea(rect) else { return false }
+        let dx = point.x - rect.midX
+        let dy = point.y - rect.midY
+        let rx = rect.width / 2.0
+        let ry = rect.height / 2.0
+        return filled
+            ? ellipseValue(dx: dx, dy: dy, rx: rx, ry: ry) <= 1.0
+            : ellipseRingContains(dx: dx, dy: dy, rx: rx, ry: ry, catchment: catchment)
+    }
+
+    static func hasArea(_ rect: CGRect) -> Bool {
+        rect.width > 0 && rect.height > 0
     }
 
     /// (dx/rx)² + (dy/ry)²: at most 1 inside the ellipse with radii rx, ry
@@ -305,17 +292,7 @@ public final class EllipseLayer: AnnotationLayer {
 
     public func hitTestHandle(point: CGPoint, radius: CGFloat = 8.0) -> Int? {
         guard getBoundingBox().insetBy(dx: -12, dy: -12).contains(point) else { return nil }
-        let handles = getHandlePoints()
-        let hitRadius = max(radius, 10.0)
-        let hitRadiusSq = hitRadius * hitRadius
-        for (i, hp) in handles.enumerated() {
-            let dx = point.x - hp.x
-            let dy = point.y - hp.y
-            if dx * dx + dy * dy <= hitRadiusSq {
-                return i
-            }
-        }
-        return nil
+        return firstHandle(getHandlePoints(), near: point, radius: max(radius, 10.0))
     }
 
     public func getHandlePoints() -> [CGPoint] {
@@ -499,21 +476,18 @@ public final class LineLayer: AnnotationLayer {
         context.setLineWidth(strokeWidth)
         context.setLineCap(.round)
 
-        switch lineStyle {
-        case .solid:
-            context.setLineDash(phase: 0, lengths: [])
-        case .dashed:
-            context.setLineDash(phase: 0, lengths: [strokeWidth * 3, strokeWidth * 2])
-        case .dotted:
-            context.setLineDash(phase: 0, lengths: [1, strokeWidth * 2])
-            context.setLineCap(.round)
-        }
+        context.setLineDash(phase: 0, lengths: Self.dashLengths(lineStyle, width: strokeWidth))
 
         context.move(to: start)
         context.addLine(to: end)
         context.strokePath()
 
         context.restoreGState()
+    }
+
+    /// The dash pattern of `style` for a line `width` wide: none when solid, round dots or dashes otherwise
+    static func dashLengths(_ style: LineStyle, width: CGFloat) -> [CGFloat] {
+        style == .solid ? [] : [style == .dotted ? 1 : width * 3, width * 2]
     }
 
     public func clone(withID newID: UUID) -> AnnotationLayer {

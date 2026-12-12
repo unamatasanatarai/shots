@@ -96,34 +96,44 @@ public final class ArrowLayer: AnnotationLayer {
 
     public func getBoundingBox() -> CGRect {
         if let cached = _cachedBoundingBox { return cached }
-
-        let path = pathForArrow()
-        let bounds = path.boundingBoxOfPath
-
-        let padding = max(strokeWidth * 2.0 + 8.0, 16.0)
-        let box: CGRect
-        if bounds.isNull || bounds.isEmpty || bounds.isInfinite {
-            let handle = bendHandle
-            let minX = min(start.x, end.x, handle.x)
-            let minY = min(start.y, end.y, handle.y)
-            let maxX = max(start.x, end.x, handle.x)
-            let maxY = max(start.y, end.y, handle.y)
-            box = CGRect(
-                x: minX - padding,
-                y: minY - padding,
-                width: max(padding * 2, maxX - minX + padding * 2),
-                height: max(padding * 2, maxY - minY + padding * 2)
-            )
-        } else {
-            var b = bounds.insetBy(dx: -padding, dy: -padding)
-            b = b.union(CGRect(x: start.x - padding, y: start.y - padding, width: padding * 2, height: padding * 2))
-            b = b.union(CGRect(x: end.x - padding, y: end.y - padding, width: padding * 2, height: padding * 2))
-            let handle = bendHandle // on the curve: covers its handle without reaching into empty space
-            b = b.union(CGRect(x: handle.x - padding, y: handle.y - padding, width: padding * 2, height: padding * 2))
-            box = b
-        }
+        let box = computeBoundingBox()
         _cachedBoundingBox = box
         return box
+    }
+
+    /// The path's bounds padded around the ends and the bend handle; the padded points alone when the path is empty
+    func computeBoundingBox() -> CGRect {
+        let bounds = pathForArrow().boundingBoxOfPath
+        let padding = max(strokeWidth * 2.0 + 8.0, 16.0)
+        return Self.isDegenerate(bounds) ? handlesBox(padding: padding) : curveBox(bounds, padding: padding)
+    }
+
+    static func isDegenerate(_ bounds: CGRect) -> Bool {
+        bounds.isNull || bounds.isEmpty || bounds.isInfinite
+    }
+
+    /// The box around start, end and the bend handle, at least `padding` from each
+    private func handlesBox(padding: CGFloat) -> CGRect {
+        let handle = bendHandle
+        let minX = min(start.x, end.x, handle.x)
+        let minY = min(start.y, end.y, handle.y)
+        let maxX = max(start.x, end.x, handle.x)
+        let maxY = max(start.y, end.y, handle.y)
+        return CGRect(
+            x: minX - padding,
+            y: minY - padding,
+            width: max(padding * 2, maxX - minX + padding * 2),
+            height: max(padding * 2, maxY - minY + padding * 2)
+        )
+    }
+
+    /// `bounds` padded, grown to cover a padded square around start, end and the bend handle
+    private func curveBox(_ bounds: CGRect, padding: CGFloat) -> CGRect {
+        var b = bounds.insetBy(dx: -padding, dy: -padding)
+        b = b.union(CGRect(x: start.x - padding, y: start.y - padding, width: padding * 2, height: padding * 2))
+        b = b.union(CGRect(x: end.x - padding, y: end.y - padding, width: padding * 2, height: padding * 2))
+        let handle = bendHandle // on the curve: covers its handle without reaching into empty space
+        return b.union(CGRect(x: handle.x - padding, y: handle.y - padding, width: padding * 2, height: padding * 2))
     }
 
     public func contains(point: CGPoint) -> Bool {
@@ -150,47 +160,56 @@ public final class ArrowLayer: AnnotationLayer {
         switch index {
         case 0:
             start = point
-            let dx = end.x - start.x
-            let dy = end.y - start.y
-            control = CGPoint(
-                x: start.x + relativeControl.u * dx - relativeControl.v * dy,
-                y: start.y + relativeControl.u * dy + relativeControl.v * dx
-            )
+            control = controlKeepingRelativeBend()
         case 1:
             control = control(forBendHandleAt: point)
             updateRelativeControl()
         case 2:
             end = point
-            let dx = end.x - start.x
-            let dy = end.y - start.y
-            control = CGPoint(
-                x: start.x + relativeControl.u * dx - relativeControl.v * dy,
-                y: start.y + relativeControl.u * dy + relativeControl.v * dx
-            )
+            control = controlKeepingRelativeBend()
         default:
             break
         }
         invalidateCache()
     }
 
-    // MARK: - Drawing
-
-    public func draw(in context: CGContext, scale: CGFloat) {
+    /// The control point at `relativeControl` in the frame of the current start-end chord
+    func controlKeepingRelativeBend() -> CGPoint {
         let dx = end.x - start.x
         let dy = end.y - start.y
-        let totalDistSq = dx * dx + dy * dy
-        guard totalDistSq > 16.0 else { return }
+        return CGPoint(
+            x: start.x + relativeControl.u * dx - relativeControl.v * dy,
+            y: start.y + relativeControl.u * dy + relativeControl.v * dx
+        )
+    }
+
+    // MARK: - Drawing
+
+    /// The stroke color, cached per color
+    private var resolvedStrokeColor: CGColor {
+        _cachedStrokeColor ?? {
+            let c = FastColor.shared.cgColor(hex: color)
+            _cachedStrokeColor = c
+            return c
+        }()
+    }
+
+    /// The squared start-to-end distance
+    private var chordLengthSq: CGFloat {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        return dx * dx + dy * dy
+    }
+
+    public func draw(in context: CGContext, scale: CGFloat) {
+        guard chordLengthSq > 16.0 else { return }
 
         let path = pathForArrow()
         guard !path.isEmpty else { return }
 
         context.saveGState()
 
-        let strokeColor = _cachedStrokeColor ?? {
-            let c = FastColor.shared.cgColor(hex: color)
-            _cachedStrokeColor = c
-            return c
-        }()
+        let strokeColor = resolvedStrokeColor
 
         context.setFillColor(strokeColor)
         context.setStrokeColor(strokeColor)
@@ -209,22 +228,23 @@ public final class ArrowLayer: AnnotationLayer {
 
     public func pathForArrow() -> CGPath {
         if let cached = _cachedPath { return cached }
-
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        let totalDistSq = dx * dx + dy * dy
         // Too short to draw, or a non-finite length (the arc length check)
-        let arcLength = totalDistSq > 16.0 ? approximateArcLength() : 0.0
-        guard arcLength > 4.0 else {
-            let empty = CGMutablePath()
-            _cachedPath = empty
-            return empty
-        }
-
-        let dims = ArrowDimensions(arcLength: arcLength, strokeWidth: strokeWidth, biDirectional: headType == .biDirectional)
-        let path = headType == .biDirectional ? biDirectionalPath(dims) : singleHeadPath(dims)
+        let arcLength = drawableArcLength
+        let path = arcLength > 4.0 ? headedPath(arcLength: arcLength) : CGMutablePath()
         _cachedPath = path
         return path
+    }
+
+    /// The curve's length; 0 when the chord is 4 points or shorter
+    private var drawableArcLength: CGFloat {
+        chordLengthSq > 16.0 ? approximateArcLength() : 0.0
+    }
+
+    /// The arrow outline for a curve `arcLength` long, with one head or two
+    private func headedPath(arcLength: CGFloat) -> CGPath {
+        let biDirectional = headType == .biDirectional
+        let dims = ArrowDimensions(arcLength: arcLength, strokeWidth: strokeWidth, biDirectional: biDirectional)
+        return biDirectional ? biDirectionalPath(dims) : singleHeadPath(dims)
     }
 
     /// Arrowhead and shaft sizes for a given curve length and stroke width

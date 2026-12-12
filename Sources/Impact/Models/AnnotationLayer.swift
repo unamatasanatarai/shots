@@ -119,54 +119,76 @@ public final class FastColor {
 
     /// The 24-bit value of the first six hex digits after an optional '#'; nil when fewer than six lead the string
     static func hexValue24(_ hex: String) -> UInt32? {
+        let digits = hexDigits(hex).prefix(6)
+        guard digits.count == 6 else { return nil }
+        return packedNibbles(digits)
+    }
+
+    /// The UTF-8 bytes of `hex` after an optional leading '#'
+    static func hexDigits(_ hex: String) -> Substring.UTF8View {
         let utf8 = hex.utf8
-        let digits = utf8.first == 35 ? utf8.dropFirst() : utf8.dropFirst(0) // '#'
+        return utf8.first == 35 ? utf8.dropFirst() : utf8.dropFirst(0) // '#'
+    }
+
+    /// The hex digits packed into one value, 4 bits each; nil at the first byte that is not a hex digit
+    static func packedNibbles<S: Sequence>(_ bytes: S) -> UInt32? where S.Element == UInt8 {
         var val: UInt32 = 0
-        var count = 0
-        for byte in digits.prefix(6) {
+        for byte in bytes {
             guard let nibble = hexNibble(byte) else { return nil }
             val = (val << 4) | nibble
-            count += 1
         }
-        return count == 6 ? val : nil
+        return val
+    }
+
+    /// The cache key of a color: the hex alone when opaque
+    static func cacheKey(hex: String, alpha: CGFloat) -> String {
+        alpha == 1.0 ? hex : "\(hex)_\(alpha)"
+    }
+
+    /// The cached value under `key` in `cache`, else `make()` stored there (the cache is emptied past 256 entries)
+    private func cachedValue<T>(_ cache: ReferenceWritableKeyPath<FastColor, [String: T]>, key: String, make: () -> T) -> T {
+        lock.lock()
+        if let cached = self[keyPath: cache][key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let value = make()
+
+        lock.lock()
+        if self[keyPath: cache].count > 256 { self[keyPath: cache].removeAll(keepingCapacity: true) }
+        self[keyPath: cache][key] = value
+        lock.unlock()
+        return value
+    }
+
+    /// Number of cached CGColors (tests)
+    var cachedCGColorCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cgColorCache.count
+    }
+
+    /// Number of cached NSColors (tests)
+    var cachedNSColorCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return nsColorCache.count
     }
 
     public func cgColor(hex: String, alpha: CGFloat = 1.0) -> CGColor {
-        let key = alpha == 1.0 ? hex : "\(hex)_\(alpha)"
-        lock.lock()
-        if let cached = cgColorCache[key] {
-            lock.unlock()
-            return cached
+        cachedValue(\.cgColorCache, key: Self.cacheKey(hex: hex, alpha: alpha)) {
+            let (r, g, b) = Self.parseRGB(from: hex)
+            return CGColor(srgbRed: r, green: g, blue: b, alpha: alpha)
         }
-        lock.unlock()
-
-        let (r, g, b) = Self.parseRGB(from: hex)
-        let color = CGColor(srgbRed: r, green: g, blue: b, alpha: alpha)
-
-        lock.lock()
-        if cgColorCache.count > 256 { cgColorCache.removeAll(keepingCapacity: true) }
-        cgColorCache[key] = color
-        lock.unlock()
-        return color
     }
 
     public func nsColor(hex: String, alpha: CGFloat = 1.0) -> NSColor {
-        let key = alpha == 1.0 ? hex : "\(hex)_\(alpha)"
-        lock.lock()
-        if let cached = nsColorCache[key] {
-            lock.unlock()
-            return cached
+        cachedValue(\.nsColorCache, key: Self.cacheKey(hex: hex, alpha: alpha)) {
+            let (r, g, b) = Self.parseRGB(from: hex)
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
         }
-        lock.unlock()
-
-        let (r, g, b) = Self.parseRGB(from: hex)
-        let color = NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
-
-        lock.lock()
-        if nsColorCache.count > 256 { nsColorCache.removeAll(keepingCapacity: true) }
-        nsColorCache[key] = color
-        lock.unlock()
-        return color
     }
 }
 
@@ -189,12 +211,18 @@ public extension NSColor {
 /// The index of the handle nearest to `point` within `radius`. Handles of a short line/arrow/ruler overlap,
 /// and taking the first match would grab the far end (the shape flips) instead of the one under the cursor
 func nearestHandle(_ handles: [CGPoint], to point: CGPoint, radius: CGFloat) -> Int? {
-    var best: (index: Int, distSq: CGFloat)?
-    for (i, h) in handles.enumerated() {
+    let distances = handles.map { h -> CGFloat in
         let d = (point.x - h.x) * (point.x - h.x) + (point.y - h.y) * (point.y - h.y)
-        if d <= radius * radius, d < (best?.distSq ?? .infinity) { best = (i, d) }
+        return d.isNaN ? .infinity : d // a NaN handle is never the nearest
     }
-    return best?.index
+    guard let best = distances.indices.min(by: { distances[$0] < distances[$1] }) else { return nil }
+    return distances[best] <= radius * radius ? best : nil
+}
+
+/// The index of the first handle within `radius` of `point`
+func firstHandle(_ handles: [CGPoint], near point: CGPoint, radius: CGFloat) -> Int? {
+    let radiusSq = radius * radius
+    return handles.firstIndex { (point.x - $0.x) * (point.x - $0.x) + (point.y - $0.y) * (point.y - $0.y) <= radiusSq }
 }
 
 /// True when `point` lies on the border band of `rect` (`catchment` points either side of its outline). A rect
