@@ -39,7 +39,7 @@ public final class RecognitionService {
 
     /// Creates and executes a generic Vision image request handler on a CGImage.
     public func performRequests(_ requests: [VNRequest], on image: CGImage, orientation: CGImagePropertyOrientation = .up) throws {
-        guard image.width > 0 && image.height > 0 else { return }
+        guard Self.hasPixels(image) else { return }
         let handler = VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:])
         try handler.perform(requests)
     }
@@ -70,7 +70,7 @@ public final class RecognitionService {
 
     /// Detects and decodes QR codes in the provided CGImage using Apple Vision.
     public func recognizeQRCodes(in image: CGImage) throws -> [RecognitionItem] {
-        guard image.width > 0 && image.height > 0 else { return [] }
+        guard Self.hasPixels(image) else { return [] }
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
 
@@ -148,7 +148,7 @@ public final class RecognitionService {
 
     /// Detects and decodes 1D barcodes in the provided CGImage using Apple Vision.
     public func recognizeBarcodes(in image: CGImage) throws -> [RecognitionItem] {
-        guard image.width > 0 && image.height > 0 else { return [] }
+        guard Self.hasPixels(image) else { return [] }
         let request = VNDetectBarcodesRequest()
         request.symbologies = RecognitionService.oneDimensionalBarcodeSymbologies
 
@@ -188,26 +188,33 @@ public final class RecognitionService {
         in image: CGImage,
         languages: [String] = RecognitionService.defaultOCRLanguages
     ) throws -> [RecognitionItem] {
-        guard image.width > 0 && image.height > 0 else { return [] }
+        guard Self.hasPixels(image) else { return [] }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = languages
         request.usesLanguageCorrection = true
 
         try performRequests([request], on: image)
+        return Self.textItems(from: request.results, width: image.width, height: image.height)
+    }
 
-        let results = request.results ?? []
-
-        // Sort observations into natural reading order: rows top-to-bottom, then left-to-right.
-        // Boxes are converted to pixels so row grouping does not depend on the image aspect ratio.
+    /// Text items of the observations in natural reading order: rows top-to-bottom, then left-to-right.
+    /// Boxes are converted to pixels so row grouping does not depend on the image aspect ratio.
+    static func textItems(from observations: [VNRecognizedTextObservation]?, width: Int, height: Int) -> [RecognitionItem] {
+        let results = observations ?? []
         let pixelBoxes = results.map {
-            VNImageRectForNormalizedRect($0.boundingBox, image.width, image.height)
+            VNImageRectForNormalizedRect($0.boundingBox, width, height)
         }
-        return RecognitionService.readingOrder(of: pixelBoxes).compactMap { index in
+        return readingOrder(of: pixelBoxes).compactMap { index in
             results[index].topCandidates(1).first.flatMap {
-                RecognitionService.textItem(string: $0.string, confidence: $0.confidence)
+                textItem(string: $0.string, confidence: $0.confidence)
             }
         }
+    }
+
+    /// The image has a positive size
+    static func hasPixels(_ image: CGImage) -> Bool {
+        image.width > 0 && image.height > 0
     }
 
     /// A text item for a recognized string, nil when it is only whitespace
@@ -256,7 +263,7 @@ public final class RecognitionService {
     /// Inspects the image and automatically picks the appropriate recognition mode:
     /// Prioritizes QR Codes, then 1D Barcodes, and falls back to OCR Text extraction.
     public func recognizeUnified(in image: CGImage) throws -> RecognitionItem? {
-        guard image.width > 0 && image.height > 0 else { return nil }
+        guard Self.hasPixels(image) else { return nil }
 
         // 1. Single-pass detection for QR Codes and 1D Barcodes
         let barcodeRequest = VNDetectBarcodesRequest()

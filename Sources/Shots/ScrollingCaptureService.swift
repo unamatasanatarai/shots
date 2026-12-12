@@ -143,11 +143,21 @@ final class ScrollStitcher {
     private static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
     private func appendRows(of frame: CGImage, from sourceY: Int, count: Int) {
-        guard let buffer = buffer, width > 0 else { return }
+        guard let buffer = writableBuffer, let slice = slice(of: frame, from: sourceY, count: count) else { return }
+        render(slice.crop, rows: slice.rows, into: buffer)
+    }
+
+    /// The buffer while rows can be written (nil after makeImage, or for a zero-width first frame)
+    private var writableBuffer: NSMutableData? {
+        width > 0 ? buffer : nil
+    }
+
+    /// The frame's rows from `sourceY` that still fit under the height cap; nil when none fit
+    private func slice(of frame: CGImage, from sourceY: Int, count: Int) -> (crop: CGImage, rows: Int)? {
         let rows = min(count, maxHeight - height)
         let sliceWidth = min(width, frame.width)
-        guard rows > 0, let crop = frame.cropping(to: CGRect(x: 0, y: sourceY, width: sliceWidth, height: rows)) else { return }
-        render(crop, rows: rows, into: buffer)
+        guard rows > 0, let crop = frame.cropping(to: CGRect(x: 0, y: sourceY, width: sliceWidth, height: rows)) else { return nil }
+        return (crop, rows)
     }
 
     /// Grows the shared buffer and renders the crop (`rows` tall, at most `width` wide) straight into its tail,
@@ -220,6 +230,10 @@ public final class ScrollingCaptureService {
         // If frames are identical, shift is 0
         if pair.isIdentical() { return 0 }
         if pair.height <= 5 { return pair.height }
+        return searchedShift(in: pair, expectedShift: expectedShift)
+    }
+
+    private func searchedShift(in pair: FramePair, expectedShift: Int?) -> Int {
         let window = SearchWindow(width: pair.width, height: pair.height)
         // 1. Exact full-row matching: finds the shift for sparse content that a sampling grid misses
         // 2. Tolerant sampled matching (content re-rendered slightly differently between frames)
@@ -300,39 +314,58 @@ public final class ScrollingCaptureService {
     /// (not a single flat colour), so blank background rows cannot vote for a shift
     private func rowSignatures(
         ptr: UnsafePointer<UInt8>, bpr: Int, len: Int, height: Int, colStart: Int, colEnd: Int
-    ) -> (hashes: [Int], informative: [Bool])? {
+    ) -> Signature? {
         let byteStart = colStart * 4
         let byteCount = (colEnd - colStart) * 4
-        guard byteCount > 0, (height - 1) * bpr + byteStart + byteCount <= len else { return nil }
+        guard Self.rowsFit(height: height, bpr: bpr, byteStart: byteStart, byteCount: byteCount, len: len) else { return nil }
         var hashes = [Int](repeating: 0, count: height)
         var informative = [Bool](repeating: false, count: height)
         let raw = UnsafeRawPointer(ptr)
         for y in 0..<height {
-            let rowStart = y * bpr + byteStart
-            var hasher = Hasher()
-            hasher.combine(bytes: UnsafeRawBufferPointer(start: raw + rowStart, count: byteCount))
-            hashes[y] = hasher.finalize()
-            // A row is a single flat colour iff it equals itself shifted by one pixel
-            informative[y] = byteCount > 4 && memcmp(raw + rowStart, raw + rowStart + 4, byteCount - 4) != 0
+            (hashes[y], informative[y]) = Self.rowSignature(at: raw + y * bpr + byteStart, byteCount: byteCount)
         }
         return (hashes, informative)
     }
 
+    /// Every row's [byteStart, byteStart + byteCount) lies inside the buffer, and the span is not empty
+    static func rowsFit(height: Int, bpr: Int, byteStart: Int, byteCount: Int, len: Int) -> Bool {
+        byteCount > 0 && (height - 1) * bpr + byteStart + byteCount <= len
+    }
+
+    /// A row span's hash, and whether it carries content
+    private static func rowSignature(at row: UnsafeRawPointer, byteCount: Int) -> (hash: Int, informative: Bool) {
+        var hasher = Hasher()
+        hasher.combine(bytes: UnsafeRawBufferPointer(start: row, count: byteCount))
+        // A row is a single flat colour iff it equals itself shifted by one pixel
+        return (hasher.finalize(), byteCount > 4 && memcmp(row, row + 4, byteCount - 4) != 0)
+    }
+
+    typealias Signature = (hashes: [Int], informative: [Bool])
     typealias ShiftCandidate = (shift: Int, matches: Int)
 
     /// Smallest-ambiguity exact shift: the shift where (nearly) every content row of the overlap
     /// matches byte-for-byte. Returns nil when no shift matches well enough (caller falls back
     /// to the tolerant sampled search).
     private func exactRowShift(in pair: FramePair, window: SearchWindow, expectedShift: Int?) -> Int? {
+        // Flat frames (no content rows at all) carry no alignment information
+        guard let sigs = signatures(of: pair, window: window), Self.hasContent(sigs.0, sigs.1) else { return nil }
+        let candidates = Self.shiftCandidates(sigs.0, sigs.1, height: pair.height, maxShift: window.maxShift)
+        return Self.pickShift(from: candidates, expectedShift: expectedShift)
+    }
+
+    /// Row signatures of both frames over the window's columns; nil when either cannot be read
+    private func signatures(of pair: FramePair, window: SearchWindow) -> (Signature, Signature)? {
         let height = pair.height
         guard let sig1 = rowSignatures(ptr: pair.ptr1, bpr: pair.bpr1, len: pair.len1, height: height, colStart: window.colStart, colEnd: window.colEnd),
               let sig2 = rowSignatures(ptr: pair.ptr2, bpr: pair.bpr2, len: pair.len2, height: height, colStart: window.colStart, colEnd: window.colEnd) else {
             return nil
         }
-        // Flat frames (no content rows at all) carry no alignment information
-        guard sig1.informative.contains(true) || sig2.informative.contains(true) else { return nil }
-        let candidates = Self.shiftCandidates(sig1, sig2, height: height, maxShift: window.maxShift)
-        return Self.pickShift(from: candidates, expectedShift: expectedShift)
+        return (sig1, sig2)
+    }
+
+    /// Either frame has at least one content row
+    static func hasContent(_ sig1: Signature, _ sig2: Signature) -> Bool {
+        sig1.informative.contains(true) || sig2.informative.contains(true)
     }
 
     /// Every shift where (nearly) all content rows of the overlap line up, with its match count
@@ -368,14 +401,22 @@ public final class ScrollingCaptureService {
             var y = 0
             let overlap = height - shift
             while y < overlap {
-                let a = y + shift
-                if i1[a] || i2[y] {
-                    considered += 1
-                    matches += h1[a] == h2[y] ? 1 : 0
-                }
+                let row = rowMatch(y + shift, y)
+                considered += row.considered
+                matches += row.matches
                 y += 1
             }
             return (considered, matches)
+        }
+
+        /// Row `a` of frame 1 against row `b` of frame 2: counted when either carries content
+        func rowMatch(_ a: Int, _ b: Int) -> (considered: Int, matches: Int) {
+            guard i1[a] || i2[b] else { return (0, 0) }
+            return (1, RowSignatures.count(h1[a] == h2[b]))
+        }
+
+        static func count(_ matched: Bool) -> Int {
+            matched ? 1 : 0
         }
 
         func candidate(forShift shift: Int, height: Int) -> ShiftCandidate? {
@@ -394,11 +435,17 @@ public final class ScrollingCaptureService {
     static func pickShift(from candidates: [ShiftCandidate], expectedShift: Int?) -> Int? {
         // No movement wins when it explains at least as much content as any real shift: at the bottom of a
         // periodic page (grid, ruled rows) every period multiple lines up too, but the page did not move
-        let bestPositiveMatches = candidates.filter { $0.shift > 0 }.map(\.matches).max() ?? 0
-        if let still = candidates.first(where: { $0.shift == 0 }), still.matches >= bestPositiveMatches {
+        if stillWins(candidates) {
             return 0
         }
         return shiftNearest(expectedShift, in: candidates) ?? mostMatchingShift(in: candidates)
+    }
+
+    /// Shift 0 is aligned and matches at least as many content rows as every positive shift
+    static func stillWins(_ candidates: [ShiftCandidate]) -> Bool {
+        let bestPositiveMatches = candidates.filter { $0.shift > 0 }.map(\.matches).max() ?? 0
+        guard let still = candidates.first(where: { $0.shift == 0 }) else { return false }
+        return still.matches >= bestPositiveMatches
     }
 
     /// The scroll that was actually posted decides between equally good periodic alignments, but only

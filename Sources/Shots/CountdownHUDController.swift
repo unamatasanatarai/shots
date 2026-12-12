@@ -21,7 +21,44 @@ public final class CountdownHUDController {
     public private(set) var isCountingDown: Bool = false
     private var pendingCompletionWorkItem: DispatchWorkItem?
 
-    private init() {}
+    /// The system calls behind the countdown: cursor, timer, HUD presentation, key monitors and the final delay
+    struct Environment {
+        var showCursor: () -> Void
+        var activeScreen: () -> NSScreen?
+        var scheduleTimer: (@escaping (Timer) -> Void) -> Timer
+        var orderFront: (NSPanel) -> Void
+        var addLocalMonitor: (@escaping (NSEvent) -> NSEvent?) -> Any?
+        var addGlobalMonitor: (@escaping (NSEvent) -> Void) -> Any?
+        var removeMonitor: (Any) -> Void
+        var onMain: (@escaping () -> Void) -> Void
+        var afterDelay: (TimeInterval, DispatchWorkItem) -> Void
+
+        static let live = Environment(
+            showCursor: {
+                NSCursor.unhide()
+                NSCursor.arrow.set()
+                CGDisplayShowCursor(kCGNullDirectDisplay)
+            },
+            activeScreen: { CaptureService.shared.activeScreen() },
+            scheduleTimer: { block in
+                let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true, block: block)
+                RunLoop.main.add(timer, forMode: .common)
+                return timer
+            },
+            orderFront: { $0.orderFrontRegardless() },
+            addLocalMonitor: { NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: $0) },
+            addGlobalMonitor: { NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: $0) },
+            removeMonitor: { NSEvent.removeMonitor($0) },
+            onMain: { DispatchQueue.main.async(execute: $0) },
+            afterDelay: { DispatchQueue.main.asyncAfter(deadline: .now() + $0, execute: $1) }
+        )
+    }
+
+    private let environment: Environment
+
+    init(environment: Environment = .live) {
+        self.environment = environment
+    }
 
     // MARK: - Public API
 
@@ -45,27 +82,29 @@ public final class CountdownHUDController {
         }
 
         // Guarantee that the mouse cursor is visible and not hidden
-        NSCursor.unhide()
-        NSCursor.arrow.set()
-        CGDisplayShowCursor(kCGNullDirectDisplay)
+        environment.showCursor()
 
         isCountingDown = true
         remainingSeconds = seconds
         onCompleteHandler = onComplete
         onCancelHandler = onCancel
 
-        let targetScreen = screen ?? CaptureService.shared.activeScreen() ?? NSScreen.main ?? NSScreen()
-        createAndShowHUD(on: targetScreen)
+        createAndShowHUD(on: hudScreen(requested: screen))
         installEscapeMonitors()
 
-        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
-            guard let self = self else {
-                timer.invalidate()
-                return
-            }
-            self.tick()
+        countdownTimer = environment.scheduleTimer { [weak self] timer in
+            self?.tick() ?? timer.invalidate()
         }
-        RunLoop.main.add(countdownTimer!, forMode: .common)
+    }
+
+    /// The requested screen, else the active one, else the main screen
+    func hudScreen(requested: NSScreen?) -> NSScreen {
+        requested ?? environment.activeScreen() ?? Self.mainScreen()
+    }
+
+    /// The main screen (a blank screen object without displays)
+    static func mainScreen(_ main: NSScreen? = NSScreen.main) -> NSScreen {
+        main ?? NSScreen()
     }
 
     /// Aborts any active countdown immediately and dismisses the HUD.
@@ -84,14 +123,12 @@ public final class CountdownHUDController {
 
     // MARK: - Countdown Loop
 
-    private func tick() {
+    func tick() {
         remainingSeconds -= 1
         if remainingSeconds > 0 {
             updateHUD()
             // Maintain visible arrow cursor during every tick
-            NSCursor.unhide()
-            NSCursor.arrow.set()
-            CGDisplayShowCursor(kCGNullDirectDisplay)
+            environment.showCursor()
         } else {
             complete()
         }
@@ -110,7 +147,7 @@ public final class CountdownHUDController {
             completeHandler?()
         }
         pendingCompletionWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: workItem)
+        environment.afterDelay(0.06, workItem)
     }
 
     private func cleanup() {
@@ -120,12 +157,10 @@ public final class CountdownHUDController {
 
         removeEscapeMonitors()
 
-        if let panel = hudPanel {
-            panel.orderOut(nil)
-            self.hudPanel = nil
-            self.numberLabel = nil
-            self.subtitleLabel = nil
-        }
+        hudPanel?.orderOut(nil)
+        hudPanel = nil
+        numberLabel = nil
+        subtitleLabel = nil
         CATransaction.flush()
     }
 
@@ -151,6 +186,13 @@ public final class CountdownHUDController {
     }
 
     private func createAndShowHUD(on screen: NSScreen) {
+        let panel = makeHUDPanel(on: screen)
+        environment.orderFront(panel)
+        self.hudPanel = panel
+    }
+
+    /// Builds the countdown panel centred on the screen (not shown yet) and keeps its labels
+    func makeHUDPanel(on screen: NSScreen) -> NSPanel {
         let panelSize = NSSize(width: 160, height: 160)
         let screenFrame = screen.frame
         let origin = NSPoint(
@@ -174,11 +216,7 @@ public final class CountdownHUDController {
 
         // Timer symbol icon
         let iconImageView = NSImageView(frame: NSRect(x: (panelSize.width - 24) / 2, y: 116, width: 24, height: 24))
-        if let icon = NSImage(systemSymbolName: "timer", accessibilityDescription: "Timer") {
-            let config = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
-            iconImageView.image = icon.withSymbolConfiguration(config)
-            iconImageView.contentTintColor = NSColor.white.withAlphaComponent(0.9)
-        }
+        Self.applyTimerIcon(NSImage(systemSymbolName: "timer", accessibilityDescription: "Timer"), to: iconImageView)
         container.addSubview(iconImageView)
 
         // Large Countdown Digit
@@ -209,10 +247,24 @@ public final class CountdownHUDController {
 
         visualEffect.addSubview(container)
         panel.contentView = visualEffect
-
-        panel.orderFrontRegardless()
-        self.hudPanel = panel
+        return panel
     }
+
+    /// Shows the timer symbol, tinted, when it exists
+    static func applyTimerIcon(_ icon: NSImage?, to imageView: NSImageView) {
+        guard let icon = icon else { return }
+        let config = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        imageView.image = icon.withSymbolConfiguration(config)
+        imageView.contentTintColor = NSColor.white.withAlphaComponent(0.9)
+    }
+
+    /// The labels' current text (nil when no HUD is shown)
+    var hudText: (number: String?, subtitle: String?) {
+        (numberLabel?.stringValue, subtitleLabel?.stringValue)
+    }
+
+    /// True while the HUD panel exists
+    var isShowingHUD: Bool { hudPanel != nil }
 
     private func updateHUD() {
         numberLabel?.stringValue = "\(remainingSeconds)"
@@ -224,31 +276,36 @@ public final class CountdownHUDController {
     private func installEscapeMonitors() {
         removeEscapeMonitors()
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape
-                self?.cancel()
-                return nil
-            }
-            return event
+        localKeyMonitor = environment.addLocalMonitor { [weak self] event in
+            Self.handleLocalKeyDown(event) { self?.cancel() }
         }
 
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape
-                DispatchQueue.main.async {
-                    self?.cancel()
-                }
+        let onMain = environment.onMain
+        globalKeyMonitor = environment.addGlobalMonitor { [weak self] event in
+            Self.handleGlobalKeyDown(event) {
+                onMain { self?.cancel() }
             }
         }
     }
 
+    /// Local monitor: Escape cancels and is swallowed, other keys pass through
+    static func handleLocalKeyDown(_ event: NSEvent, cancel: () -> Void) -> NSEvent? {
+        guard event.keyCode == 53 else { return event } // Escape
+        cancel()
+        return nil
+    }
+
+    /// Global monitor: Escape cancels
+    static func handleGlobalKeyDown(_ event: NSEvent, cancel: () -> Void) {
+        guard event.keyCode == 53 else { return } // Escape
+        cancel()
+    }
+
+    /// True while key monitors are installed
+    var hasEscapeMonitors: Bool { localKeyMonitor != nil || globalKeyMonitor != nil }
+
     private func removeEscapeMonitors() {
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
-        }
-        if let monitor = globalKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalKeyMonitor = nil
-        }
+        AutoscrollCaptureCoordinator.removeMonitor(&localKeyMonitor, remove: environment.removeMonitor)
+        AutoscrollCaptureCoordinator.removeMonitor(&globalKeyMonitor, remove: environment.removeMonitor)
     }
 }

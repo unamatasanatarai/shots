@@ -650,6 +650,550 @@ enum CaptureTests {
             let capped = AutoscrollStepper(firstFrame: f0, maxHeight: 420, expectedShift: 0)
             assert(capped.consume(f1), "Reaching the height cap stops")
         }
+
+        // MARK: - CaptureManager With Injected System Calls
+
+        testRunner("Capture: CaptureManager - Triggers Stop Without Permission") {
+            let rec = CaptureRecorder()
+            rec.permitted = false
+            let manager = CaptureManager(environment: rec.environment())
+            var delivered: [CGImage] = []
+            manager.imageSink = { delivered.append($0) }
+            var results: [String] = []
+            manager.startRegionCapture()
+            manager.startOCRRecognition { results.append("ocr \($0 == nil)") }
+            manager.startRuler { results.append("ruler \($0 == nil)") }
+            manager.startColorPicker { results.append("picker \($0 == nil)") }
+            manager.startScrollingCapture { results.append("scroll \($0 == nil)") }
+            manager.captureFullscreen()
+            manager.lastCapture = LastCaptureRecord(mode: .fullscreen)
+            manager.repeatPreviousScreenshot()
+            let expected = ["ocr true", "ruler true", "picker true", "scroll true"]
+            assert(results == expected, "Denied triggers complete with nil: \(results)")
+            assert(rec.selections.isEmpty && rec.events.isEmpty && rec.countdowns.isEmpty && delivered.isEmpty, "Nothing starts: \(rec.events)")
+            assert(rec.permissionRequests == [
+                "Area Screenshot", "OCR Recognition", "Screen Ruler", "Color Picker", "Scrolling Capture",
+                "Fullscreen Screenshot", "Repeat Screenshot"
+            ], "Each trigger asks for its tool: \(rec.permissionRequests)")
+
+            // Granted when triggered, revoked by the time the action runs
+            let revoked = CaptureRecorder()
+            let late = CaptureManager(environment: revoked.environment())
+            late.imageSink = { delivered.append($0) }
+            results.removeAll()
+            revoked.answers = [true, false]
+            late.startRegionCapture(delay: 0)
+            revoked.answers = [true, false]
+            late.startOCRRecognition { results.append("ocr \($0 == nil)") }
+            revoked.answers = [true, false]
+            late.startRuler { results.append("ruler \($0 == nil)") }
+            revoked.answers = [true, false]
+            late.startColorPicker { results.append("picker \($0 == nil)") }
+            revoked.answers = [true, false]
+            late.startScrollingCapture { results.append("scroll \($0 == nil)") }
+            revoked.answers = [true, false]
+            late.captureFullscreen(delay: 0)
+            assert(late.lastCapture == nil, "A revoked fullscreen capture records nothing")
+            late.lastCapture = LastCaptureRecord(mode: .fullscreen)
+            revoked.answers = [true, false]
+            late.repeatPreviousScreenshot()
+            assert(results == expected, "Revoked actions complete with nil: \(results)")
+            assert(revoked.selections.isEmpty && revoked.events.isEmpty && delivered.isEmpty, "Nothing runs: \(revoked.events)")
+            assert(revoked.capturedDisplays.isEmpty, "No display is captured")
+        }
+
+        testRunner("Capture: CaptureManager - Area, OCR, Ruler, Picker and Scrolling Hand-offs") {
+            let rec = CaptureRecorder()
+            rec.delay = 3
+            let manager = CaptureManager(environment: rec.environment())
+            var delivered: [CGImage] = []
+            manager.imageSink = { delivered.append($0) }
+            let image = rowImage(width: 4, height: 4) { _ in 0 }
+
+            manager.startRegionCapture()
+            manager.startRegionCapture(delay: 1)
+            assert(rec.selections.map { "\($0.mode.rawValue) \($0.delay)" } == ["Area 3", "Area 1"], "Settings delay unless given")
+            rec.selections[0].completion(nil)
+            assert(delivered.isEmpty, "A cancelled selection delivers nothing")
+            rec.selections[1].completion(image)
+            assert(delivered.count == 1 && delivered[0] === image, "The selected image is delivered")
+
+            var ocrResults: [RecognitionItem?] = []
+            let item = RecognitionItem(type: .text, payload: "scan")
+            rec.recognizeResult = .success(item)
+            manager.startOCRRecognition { ocrResults.append($0) }
+            assert(rec.selections.count == 3 && rec.selections[2].mode == .ocr && rec.selections[2].delay == 0, "OCR selection")
+            rec.selections[2].completion(nil)
+            assert(ocrResults == [nil] && rec.recognized.isEmpty, "A cancelled OCR selection completes with nil")
+            rec.selections[2].completion(image)
+            assert(rec.recognized.count == 1 && rec.recognized[0] === image, "The selection is recognized")
+            assert(ocrResults == [nil, item] && rec.published == ["scan"], "The newest result is published: \(rec.published)")
+            assert(delivered.count == 1, "OCR images are not saved")
+
+            var strings: [String?] = []
+            manager.startRuler { strings.append($0) }
+            manager.startColorPicker { strings.append($0) }
+            assert(strings == ["ruler", "#FFFFFF"], "Ruler and picker results reach the caller: \(strings)")
+            rec.autoscrollImage = image
+            var scrolled: [CGImage?] = []
+            manager.startScrollingCapture { scrolled.append($0) }
+            assert(scrolled.count == 1 && scrolled[0] === image, "Autoscroll result reaches the caller")
+            assert(rec.events == ["ruler", "picker", "autoscroll"], "\(rec.events)")
+
+            assert(manager.processScrollingFrames([]) == nil, "No frames, no image")
+            let document = [105, 210, 330, 420, 470].flatMap { top in [(15, top, 30, 12), (75, top, 30, 12)] }
+            let f0 = renderBlocks(document, width: 600, height: 400, offset: 0)
+            let f1 = renderBlocks(document, width: 600, height: 400, offset: 50)
+            let kept = manager.processScrollingFrames([f0, f1])
+            assert(kept?.height == 450 && delivered.count == 1, "Stitched without dispatch")
+            let sent = manager.processScrollingFrames([f0, f1], dispatch: true)
+            assert(sent?.height == 450 && delivered.count == 2 && delivered[1] === sent, "Stitched and dispatched")
+        }
+
+        testRunner("Capture: CaptureManager - Fullscreen Capture, Countdown, Cursor and Fallback") {
+            let rec = CaptureRecorder()
+            let screen = NSScreen()
+            let mainID = CGMainDisplayID()
+            let shotImage = rowImage(width: 4, height: 4) { _ in 1 }
+            let mainImage = rowImage(width: 4, height: 4) { _ in 2 }
+            let cursorImage = rowImage(width: 4, height: 4) { _ in 3 }
+            rec.displayIDs = [ObjectIdentifier(screen): 777]
+            rec.displayImages = [777: shotImage, mainID: mainImage]
+            let manager = CaptureManager(environment: rec.environment())
+            var delivered: [CGImage] = []
+            manager.imageSink = { delivered.append($0) }
+
+            manager.captureFullscreen(screen: screen, delay: 0)
+            assert(delivered.count == 1 && delivered[0] === shotImage, "The requested screen's display is captured")
+            assert(rec.capturedDisplays == [777] && rec.countdowns.isEmpty, "No countdown without delay")
+            assert(manager.lastCapture?.mode == .fullscreen, "Fullscreen is recorded")
+
+            rec.includeCursor = true
+            rec.compositeResult = cursorImage
+            manager.captureFullscreen(screen: screen, delay: 0)
+            assert(delivered.last === cursorImage, "Cursor composited when enabled")
+            assert(rec.composited.last?.screen === screen && rec.composited.last?.cropRect == nil, "Whole screen, no crop")
+            rec.compositeResult = nil
+            manager.captureFullscreen(screen: screen, delay: 0)
+            assert(delivered.last === shotImage, "A failed composite keeps the capture")
+            rec.includeCursor = false
+
+            rec.delay = 2
+            rec.runCountdowns = false
+            manager.captureFullscreen(screen: screen)
+            assert(rec.countdowns.count == 1 && rec.countdowns[0].seconds == 2 && rec.countdowns[0].screen === screen, "Countdown on the screen")
+            let beforeCountdown = delivered.count
+            rec.countdowns[0].action()
+            assert(delivered.count == beforeCountdown + 1, "The capture runs when the countdown ends")
+            rec.active = screen
+            manager.captureFullscreen(delay: 1)
+            assert(rec.countdowns.last?.seconds == 1 && rec.countdowns.last?.screen === screen, "Countdown on the active screen")
+            rec.delay = 0
+
+            rec.capturedDisplays.removeAll()
+            manager.captureFullscreen(screen: NSScreen(), delay: 0)
+            assert(rec.capturedDisplays == [mainID] && delivered.last === mainImage, "A screen without ID captures the main display")
+
+            rec.displayImages = [mainID: mainImage]
+            rec.capturedDisplays.removeAll()
+            manager.captureFullscreen(screen: screen, delay: 0)
+            assert(rec.capturedDisplays == [777, mainID] && delivered.last === mainImage, "Failed capture falls back to the main display")
+
+            rec.displayImages = [:]
+            var count = delivered.count
+            manager.captureFullscreen(screen: screen, delay: 0)
+            assert(delivered.count == count, "Nothing is delivered when the fallback fails too")
+
+            rec.activeShot = (shotImage, screen, 777)
+            rec.includeCursor = true
+            rec.compositeResult = cursorImage
+            manager.captureFullscreen(delay: 0)
+            assert(delivered.last === cursorImage && rec.composited.last?.screen === screen, "Active display with cursor")
+            rec.includeCursor = false
+
+            rec.displayImages = [mainID: mainImage]
+            rec.activeShot = (nil, screen, 777)
+            count = delivered.count
+            manager.captureFullscreen(delay: 0)
+            assert(delivered.count == count + 1 && delivered.last === mainImage, "No active image: fallback")
+            rec.activeShot = nil
+            manager.captureFullscreen(delay: 0)
+            assert(delivered.count == count + 2 && delivered.last === mainImage, "No active display: fallback")
+        }
+
+        testRunner("Capture: CaptureManager - Repeat Each Recorded Mode") {
+            let rec = CaptureRecorder()
+            let screen = NSScreen()
+            rec.screens = [screen]
+            rec.displayIDs = [ObjectIdentifier(screen): 777]
+            let manager = CaptureManager(environment: rec.environment())
+            var delivered: [CGImage] = []
+            manager.imageSink = { delivered.append($0) }
+
+            manager.repeatPreviousScreenshot()
+            assert(rec.events.isEmpty && rec.countdowns.isEmpty && rec.regionCalls.isEmpty, "Nothing to repeat")
+
+            let rect = NSRect(x: 10, y: 20, width: 100, height: 50)
+            let frame = screen.frame
+            let regionImage = rowImage(width: 4, height: 4) { _ in 1 }
+            let cursorImage = rowImage(width: 4, height: 4) { _ in 2 }
+
+            // Region, after a countdown on the recorded screen
+            manager.lastCapture = LastCaptureRecord(mode: .region(rect: rect, screenFrame: frame, displayID: 777))
+            rec.regionImage = regionImage
+            rec.delay = 1
+            manager.repeatPreviousScreenshot()
+            assert(rec.countdowns.last?.seconds == 1 && rec.countdowns.last?.screen === screen, "Countdown on the recorded screen")
+            assert(rec.regionCalls.last == "777 \(rect) \(frame.size)", "Same region: \(rec.regionCalls)")
+            assert(delivered.last === regionImage, "Region delivered")
+            rec.delay = 0
+            rec.includeCursor = true
+            rec.compositeResult = cursorImage
+            manager.repeatPreviousScreenshot()
+            assert(delivered.last === cursorImage, "Region with cursor")
+            assert(rec.composited.last?.screen === screen && rec.composited.last?.cropRect == rect, "Cursor on the display's screen, cropped")
+            manager.lastCapture = LastCaptureRecord(mode: .region(rect: rect, screenFrame: frame, displayID: 5))
+            manager.repeatPreviousScreenshot()
+            assert(rec.composited.count == 2 && rec.composited.last?.screen !== screen, "A gone display composites on the main screen")
+            rec.includeCursor = false
+            rec.regionImage = nil
+            var count = delivered.count
+            manager.repeatPreviousScreenshot()
+            assert(delivered.count == count, "A failed region capture saves nothing (no full-display fallback)")
+
+            // Scrolling: by display, else by frame, else the main screen
+            manager.lastCapture = LastCaptureRecord(mode: .scrolling(rect: rect, screenFrame: frame, displayID: 777))
+            manager.repeatPreviousScreenshot()
+            assert(rec.repeatedRegions.last?.screen === screen && rec.repeatedRegions.last?.rect == rect
+                   && rec.repeatedRegions.last?.displayID == 777, "Scrolling repeats on the display's screen")
+            manager.lastCapture = LastCaptureRecord(mode: .scrolling(rect: rect, screenFrame: frame, displayID: 5))
+            manager.repeatPreviousScreenshot()
+            assert(rec.repeatedRegions.last?.screen === screen && rec.repeatedRegions.last?.displayID == 5, "Found by frame")
+            let gone = NSRect(x: -9000, y: 0, width: 10, height: 10)
+            manager.lastCapture = LastCaptureRecord(mode: .scrolling(rect: rect, screenFrame: gone, displayID: 5))
+            let repeats = rec.repeatedRegions.count
+            manager.repeatPreviousScreenshot()
+            if let main = NSScreen.main {
+                assert(rec.repeatedRegions.count == repeats + 1 && rec.repeatedRegions.last?.screen.frame == main.frame, "Main screen")
+            } else {
+                assert(rec.repeatedRegions.count == repeats, "No screen at all: nothing repeats")
+            }
+
+            // OCR
+            let item = RecognitionItem(type: .text, payload: "repeat")
+            rec.recognizeResult = .success(item)
+            rec.regionImage = regionImage
+            var ocr: [RecognitionItem?] = []
+            manager.lastCapture = LastCaptureRecord(mode: .ocr(rect: rect, screenFrame: frame, displayID: 777))
+            manager.repeatPreviousScreenshot { ocr.append($0) }
+            assert(ocr == [item] && rec.recognized.last === regionImage && rec.published.last == "repeat", "OCR region recognized")
+            rec.regionImage = nil
+            manager.repeatPreviousScreenshot { ocr.append($0) }
+            assert(ocr == [item, nil], "Failed OCR capture completes with nil")
+
+            // Window
+            rec.windowImage = regionImage
+            rec.includeCursor = true
+            manager.lastCapture = LastCaptureRecord(mode: .window(windowID: 42, screenFrame: frame, isOCR: false))
+            count = delivered.count
+            manager.repeatPreviousScreenshot()
+            assert(delivered.count == count + 1 && delivered.last === regionImage, "Window delivered")
+            assert(rec.events.last == "windowWithCursor 42 true", "\(rec.events)")
+            rec.windowImage = nil
+            manager.repeatPreviousScreenshot()
+            assert(delivered.count == count + 1, "A closed window saves nothing")
+            rec.includeCursor = false
+            manager.lastCapture = LastCaptureRecord(mode: .window(windowID: 42, screenFrame: frame, isOCR: true))
+            manager.repeatPreviousScreenshot { ocr.append($0) }
+            assert(ocr == [item, nil, nil] && rec.events.last == "window 42", "Closed OCR window completes with nil")
+            rec.windowImage = regionImage
+            manager.repeatPreviousScreenshot { ocr.append($0) }
+            assert(ocr == [item, nil, nil, item] && rec.recognized.last === regionImage, "OCR window recognized")
+
+            // Fullscreen follows the active screen
+            manager.lastCapture = LastCaptureRecord(mode: .fullscreen)
+            rec.activeShot = (regionImage, screen, 777)
+            rec.active = screen
+            rec.delay = 1
+            count = delivered.count
+            manager.repeatPreviousScreenshot()
+            assert(rec.countdowns.last?.screen === screen && delivered.count == count + 1, "Fullscreen repeat on the active screen")
+        }
+
+        testRunner("Capture: CaptureManager - Open, Copy and Save Helpers") {
+            let image = rowImage(width: 4, height: 4) { _ in 0 }
+            let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("x.png")
+            var calls: [String] = []
+            CaptureManager.openInImpact(image, savedFileURL: url, openFile: { calls.append("file \($0.lastPathComponent)") },
+                                        openImage: { _ in calls.append("image") })
+            CaptureManager.openInImpact(image, savedFileURL: nil, openFile: { _ in calls.append("file") },
+                                        openImage: { assert($0 === image); calls.append("image") })
+            assert(calls == ["file x.png", "image"], "Saved file, else the image: \(calls)")
+
+            calls.removeAll()
+            let data = Data([1, 2, 3])
+            CaptureManager.copyToClipboard(image, encodedData: data, format: .png, savedFileURL: url,
+                                           copyPNG: { assert($0 === image && $1 == data && $2 == url); calls.append("png") },
+                                           copyLazy: { _ in calls.append("lazy") })
+            CaptureManager.copyToClipboard(image, encodedData: data, format: .jpg, savedFileURL: url,
+                                           copyPNG: { _, _, _ in calls.append("png") },
+                                           copyLazy: { assert($0 == data); calls.append("lazy") })
+            assert(calls == ["png", "lazy"], "PNG copied with the image, JPG promised lazily: \(calls)")
+
+            let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("capture-tests-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            var recorded: [URL] = []
+            let saved = CaptureManager.saveImageToDisk(data: data, format: .png, folderURL: folder,
+                                                       saveService: SaveService.shared, record: { recorded.append($0) })
+            assert(saved != nil && recorded == [saved!], "Saved and recorded")
+            assert(saved.flatMap { try? Data(contentsOf: $0) } == data, "The bytes are on disk")
+            let blocker = folder.appendingPathComponent("blocker")
+            try data.write(to: blocker)
+            let failed = CaptureManager.saveImageToDisk(data: data, format: .png, folderURL: blocker,
+                                                        saveService: SaveService.shared, record: { recorded.append($0) })
+            assert(failed == nil && recorded.count == 1, "A file in place of the folder fails without recording")
+        }
+
+        // MARK: - CountdownHUDController With Injected System Calls
+
+        testRunner("Capture: Countdown - Ticks, Completes, Cancels and Picks Its Screen") {
+            let rec = CountdownRecorder()
+            let hud = CountdownHUDController(environment: rec.environment())
+            var events: [String] = []
+            hud.startCountdown(seconds: 0, onComplete: { events.append("now") })
+            assert(events == ["now"] && !hud.isCountingDown && rec.panels.isEmpty, "Zero seconds completes at once")
+
+            let screen = NSScreen()
+            rec.active = screen
+            hud.startCountdown(seconds: 2, onComplete: { events.append("done") }, onCancel: { events.append("cancel") })
+            assert(hud.isCountingDown && hud.isShowingHUD && hud.hasEscapeMonitors && rec.cursorShows == 1, "Counting down")
+            assert(hud.hudText.number == "2" && hud.hudText.subtitle == "Capturing in 2s", "Initial labels")
+            assert(rec.panels.count == 1 && rec.panels[0].sharingType == .none, "The HUD is shown and excluded from captures")
+            assert(rec.panels[0].frame.size == NSSize(width: 160, height: 160), "HUD size")
+            assert(rec.panels[0].frame.midX == screen.frame.midX && rec.panels[0].frame.midY == screen.frame.midY, "Centred on the active screen")
+            rec.fire()
+            assert(hud.hudText.number == "1" && hud.hudText.subtitle == "Capturing in 1s" && rec.cursorShows == 2, "Tick updates the HUD")
+            rec.fire()
+            assert(!hud.isCountingDown && !hud.isShowingHUD && !hud.hasEscapeMonitors, "Finished countdown cleans up")
+            assert(rec.removed == ["local", "global"] && rec.timer?.isValid == false, "Monitors removed, timer stopped")
+            assert(events == ["now"] && rec.delayed.count == 1 && rec.delayed[0].delay == 0.06, "Completion waits for the HUD to go")
+            rec.delayed[0].item.perform()
+            assert(events == ["now", "done"], "Completion runs: \(events)")
+            hud.cancel()
+            assert(events == ["now", "done"], "Cancel when idle does nothing")
+
+            hud.startCountdown(seconds: 3, screen: screen, onComplete: { events.append("never") }, onCancel: { events.append("esc") })
+            let other = keyDown(0, "a")
+            assert(rec.localHandler?(other) === other && hud.isCountingDown, "Other keys pass through")
+            assert(rec.localHandler?(keyDown(53, "\u{1b}")) == nil && !hud.isCountingDown, "Esc is swallowed and cancels")
+            assert(events.last == "esc", "Cancel callback runs")
+
+            hud.startCountdown(seconds: 3, screen: screen, onComplete: { events.append("never") }, onCancel: { events.append("global esc") })
+            rec.globalHandler?(other)
+            rec.globalHandler?(keyDown(53, "\u{1b}"))
+            assert(!hud.isCountingDown && events.last == "global esc", "Global Esc cancels: \(events)")
+
+            hud.startCountdown(seconds: 1, screen: screen, onComplete: { events.append("late") }, onCancel: { events.append("pending cancel") })
+            rec.fire()
+            assert(!hud.isCountingDown && rec.delayed.count == 2, "Completion pending")
+            hud.cancel()
+            assert(events.last == "pending cancel" && rec.delayed[1].item.isCancelled, "Cancelling a pending completion drops it")
+
+            assert(hud.hudScreen(requested: screen) === screen, "Requested screen wins")
+            rec.active = nil
+            assert(hud.hudScreen(requested: nil).frame == CountdownHUDController.mainScreen().frame, "Main screen last")
+            assert(CountdownHUDController.mainScreen(screen) === screen, "The main screen when there is one")
+            let imageView = NSImageView()
+            CountdownHUDController.applyTimerIcon(nil, to: imageView)
+            assert(imageView.image == nil, "No symbol, no icon")
+
+            let orphanRec = CountdownRecorder()
+            var orphan: CountdownHUDController? = CountdownHUDController(environment: orphanRec.environment())
+            orphan?.startCountdown(seconds: 5, screen: screen, onComplete: {})
+            orphan = nil
+            assert(orphanRec.timer?.isValid == true, "Timer still running")
+            orphanRec.fire()
+            assert(orphanRec.timer?.isValid == false, "A timer outliving its controller stops itself")
+        }
+
+        // MARK: - Autoscroll Session With Injected System Calls
+
+        testRunner("Capture: Autoscroll - HUD Placement and Global Keys") {
+            let screenFrame = NSRect(x: 0, y: 0, width: 1000, height: 800)
+            let above = AutoscrollCaptureCoordinator.hudFrame(regionRect: NSRect(x: 100, y: 100, width: 200, height: 100), screenFrame: screenFrame)
+            assert(above == NSRect(x: 70, y: 212, width: 260, height: 36), "Above the region: \(above)")
+            let below = AutoscrollCaptureCoordinator.hudFrame(regionRect: NSRect(x: 100, y: 700, width: 200, height: 90), screenFrame: screenFrame)
+            assert(below == NSRect(x: 70, y: 652, width: 260, height: 36), "Below the region when there is no room above: \(below)")
+
+            var actions: [AutoscrollCaptureCoordinator.HUDKeyAction] = []
+            AutoscrollCaptureCoordinator.handleGlobalKeyDown(keyDown(0, "a")) { actions.append($0) }
+            AutoscrollCaptureCoordinator.handleGlobalKeyDown(keyDown(36, "\r")) { actions.append($0) }
+            AutoscrollCaptureCoordinator.handleGlobalKeyDown(keyDown(53, "\u{1b}")) { actions.append($0) }
+            assert(actions == [.finish, .abort], "Global HUD keys: \(actions)")
+        }
+
+        testRunner("Capture: Autoscroll - Session Scrolls, Stitches, Records and Releases") {
+            let document = [105, 210, 330, 420, 470].flatMap { top in [(15, top, 30, 12), (75, top, 30, 12)] }
+            let f0 = renderBlocks(document, width: 600, height: 400, offset: 0)
+            let f1 = renderBlocks(document, width: 600, height: 400, offset: 50)
+            let f2 = renderBlocks(document, width: 600, height: 400, offset: 100)
+            let screen = NSScreen()
+            let region = SelectedRegionInfo(rect: NSRect(x: 100, y: 200, width: 600, height: 400), screen: screen, displayID: 9)
+            var results: [CGImage?] = []
+
+            let rec = AutoscrollRecorder()
+            rec.frames = [f0, f1, f2, f2, f2]
+            let coordinator = AutoscrollCaptureCoordinator(environment: rec.environment())
+            coordinator.repeatAutoscrollCapture(region: region) { results.append($0) }
+            assert(results.count == 1 && results[0]?.height == 500, "Two scrolls stitched: \(results.map { $0?.height })")
+            assert(rec.processed.count == 1 && rec.processed[0] === results[0]!, "The stitched image goes to the pipeline")
+            assert(rec.records.map(\.mode) == [.scrolling(rect: region.rect, screenFrame: screen.frame, displayID: 9)], "Recorded for repeat")
+            let delta = ScrollingCaptureSpeed.slow.scrollDeltaPixels(forRegionHeight: 400)
+            let center = CGPoint(x: screen.frame.minX + 400, y: 1000 - (screen.frame.minY + 400))
+            assert(rec.scrolls.count == 4 && rec.scrolls.allSatisfy { $0.delta == delta && $0.point == center },
+                   "Scrolls at the region centre until two unmoved frames: \(rec.scrolls)")
+            let stepDelay = ScrollingCaptureSpeed.slow.stepDelayMicroseconds
+            assert(rec.sleeps == [250_000, stepDelay, stepDelay, stepDelay, stepDelay], "Settle, then pause per step: \(rec.sleeps)")
+            assert(rec.panels.count == 1 && rec.panels[0].sharingType == .none, "HUD shown, kept out of captures")
+            assert(rec.removed == ["local", "global"] && coordinator.hudPanel == nil, "HUD dismissed")
+            assert(!coordinator.isRunning, "Coordinator released")
+
+            // Global Return finishes (via the main queue); unrelated keys do nothing
+            rec.globalHandler?(keyDown(0, "a"))
+            rec.globalHandler?(keyDown(36, "\r"))
+            assert(coordinator.isFinishedEarly && !coordinator.isAborted, "Return finishes")
+
+            // Aborted while the overlay goes away: nothing is captured
+            let early = AutoscrollRecorder()
+            early.frames = [f0]
+            let earlyCoordinator = AutoscrollCaptureCoordinator(environment: early.environment())
+            early.onSleep = { [weak earlyCoordinator] _ in earlyCoordinator?.isAborted = true }
+            earlyCoordinator.repeatAutoscrollCapture(region: region) { results.append($0) }
+            assert(results.count == 2 && results[1] == nil && early.captures == 0, "Abort before the first frame")
+            assert(early.processed.isEmpty && early.removed == ["local", "global"] && !earlyCoordinator.isRunning, "Released")
+
+            // First frame fails
+            let failing = AutoscrollRecorder()
+            let failingCoordinator = AutoscrollCaptureCoordinator(environment: failing.environment())
+            failingCoordinator.repeatAutoscrollCapture(region: region) { results.append($0) }
+            assert(results.count == 3 && results[2] == nil && failing.captures == 1 && failing.scrolls.isEmpty, "No first frame")
+
+            // Esc during the session discards everything
+            let aborted = AutoscrollRecorder()
+            aborted.frames = [f0, f1, f2]
+            let abortedCoordinator = AutoscrollCaptureCoordinator(environment: aborted.environment())
+            aborted.onScroll = { [unowned aborted] in
+                assert(aborted.localHandler?(keyDown(53, "\u{1b}")) == nil, "Esc is swallowed")
+            }
+            abortedCoordinator.repeatAutoscrollCapture(region: region) { results.append($0) }
+            assert(results.count == 4 && results[3] == nil, "Aborted session completes with nil")
+            assert(aborted.scrolls.count == 1 && aborted.captures == 1 && aborted.processed.isEmpty && aborted.records.isEmpty, "Nothing saved")
+
+            // Finish button: keeps what was captured
+            let finished = AutoscrollRecorder()
+            finished.frames = [f0, f1]
+            let finishedCoordinator = AutoscrollCaptureCoordinator(environment: finished.environment())
+            finished.onScroll = { [unowned finished] in
+                let button = finished.panels.last?.contentView?.subviews.compactMap { $0 as? NSButton }.first
+                assert(button?.title == "Finish", "The HUD has a Finish button")
+                button?.performClick(nil)
+            }
+            finishedCoordinator.repeatAutoscrollCapture(region: region) { results.append($0) }
+            assert(results.count == 5 && results[4]?.height == 400, "Finished early keeps the first frame")
+            assert(finished.processed.count == 1 && finished.records.count == 1, "Saved and recorded")
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+
+        testRunner("Capture: Autoscroll - Start Flow, Permission and Re-entry") {
+            let f0 = rowImage(width: 8, height: 8) { $0 % 2 == 0 ? 0 : 200 }
+            let screen = NSScreen()
+            let region = SelectedRegionInfo(rect: NSRect(x: 0, y: 0, width: 8, height: 8), screen: screen, displayID: 3)
+            var results: [CGImage?] = []
+
+            let rec = AutoscrollRecorder()
+            rec.permitted = false
+            let coordinator = AutoscrollCaptureCoordinator(environment: rec.environment())
+            coordinator.startAutoscrollCapture { results.append($0) }
+            coordinator.repeatAutoscrollCapture(region: region) { results.append($0) }
+            assert(results.count == 2 && results.allSatisfy { $0 == nil } && rec.selection == nil, "Denied: nil at once")
+            assert(!coordinator.isRunning, "Denied starts never claim the coordinator")
+
+            rec.permitted = true
+            coordinator.startAutoscrollCapture { results.append($0) }
+            assert(coordinator.isRunning && rec.selection != nil, "Selection started, coordinator claimed")
+            coordinator.startAutoscrollCapture { results.append($0) }
+            assert(results.count == 3 && results[2] == nil && coordinator.isRunning, "Second start ignored")
+            rec.selection?(nil)
+            assert(results.count == 4 && results[3] == nil && !coordinator.isRunning, "Cancelled selection releases the coordinator")
+
+            rec.frames = [f0, f0, f0]
+            coordinator.startAutoscrollCapture { results.append($0) }
+            rec.selection?(region)
+            assert(results.count == 5 && results[4]?.height == 8 && !coordinator.isRunning, "Selected region captured")
+            assert(rec.scrolls.count == 2, "Two unmoved frames end the session: \(rec.scrolls.count)")
+        }
+
+        // MARK: - Service Helpers
+
+        testRunner("Capture: CaptureService - Active Fullscreen With Injected Grabber and Cursor Drawing") {
+            let service = CaptureService()
+            let image = rowImage(width: 4, height: 4) { _ in 0 }
+            let mainID = CGMainDisplayID()
+            var asked: [CGDirectDisplayID] = []
+            let noScreen = service.captureActiveFullscreen(screen: nil) { asked.append($0); return image }
+            assert(noScreen?.displayID == mainID && noScreen?.image === image && asked == [mainID], "No active screen: main display")
+            if let main = NSScreen.main {
+                assert(noScreen?.screen.frame == main.frame, "Shown on the main screen")
+            }
+            let blank = NSScreen()
+            asked.removeAll()
+            let shot = CaptureService.displayShot(of: blank, displayID: 5) { asked.append($0); return $0 == 5 ? image : nil }
+            assert(shot.displayID == 5 && shot.image === image && shot.screen === blank && asked == [5], "The screen's display")
+            asked.removeAll()
+            let fallback = CaptureService.displayShot(of: blank, displayID: nil) { asked.append($0); return nil }
+            assert(fallback.displayID == mainID && fallback.image == nil && asked == [mainID, mainID], "No ID: main display, retried")
+            let mainShot = CaptureService.mainDisplayShot(main: nil) { _ in nil }
+            assert(mainShot.image == nil && mainShot.displayID == mainID, "No main screen still yields a shot")
+            if let first = NSScreen.screens.first {
+                let active = service.captureActiveFullscreen(screen: first) { _ in image }
+                assert(active?.screen === first && active?.displayID == (service.displayID(for: first) ?? mainID), "Active screen's display")
+            }
+
+            let base = rowImage(width: 32, height: 32) { _ in 255 }
+            let drawn = CaptureService.drawCursor(NSCursor.arrow, at: NSPoint(x: 16, y: 16),
+                                                  in: NSRect(x: 0, y: 0, width: 32, height: 32), over: base)
+            assert(drawn.width == 32 && drawn.height == 32, "Same size")
+            assert(pixelBytes(drawn) != pixelBytes(base), "The cursor is drawn")
+        }
+
+        testRunner("Capture: Recognition and Scroll Detection - Small Helpers") {
+            assert(RecognitionService.textItems(from: nil, width: 10, height: 10).isEmpty, "No observations, no text")
+            assert(RecognitionService.textItems(from: [], width: 10, height: 10).isEmpty, "Empty observations, no text")
+            assert(RecognitionService.hasPixels(rowImage(width: 2, height: 2) { _ in 0 }), "A real image has pixels")
+
+            assert(ScrollingCaptureService.rowsFit(height: 2, bpr: 16, byteStart: 0, byteCount: 16, len: 32), "Rows fit")
+            assert(!ScrollingCaptureService.rowsFit(height: 2, bpr: 16, byteStart: 0, byteCount: 16, len: 31), "Last row overruns")
+            assert(!ScrollingCaptureService.rowsFit(height: 2, bpr: 16, byteStart: 0, byteCount: 0, len: 32), "Empty span")
+            let flat: ScrollingCaptureService.Signature = ([1, 1], [false, false])
+            let content: ScrollingCaptureService.Signature = ([1, 2], [false, true])
+            assert(ScrollingCaptureService.hasContent(flat, content) && ScrollingCaptureService.hasContent(content, flat), "Either frame")
+            assert(!ScrollingCaptureService.hasContent(flat, flat), "Flat frames")
+            assert(!ScrollingCaptureService.stillWins([]), "No candidates")
+            assert(ScrollingCaptureService.stillWins([(0, 5), (10, 5)]), "No movement wins ties")
+            assert(!ScrollingCaptureService.stillWins([(0, 4), (10, 5)]), "A better real shift wins")
+            assert(!ScrollingCaptureService.stillWins([(10, 5)]), "Shift 0 not aligned")
+            assert(ScrollingCaptureService.stillWins([(0, 1)]), "Only shift 0")
+            assert(ScrollingCaptureService.RowSignatures.count(true) == 1 && ScrollingCaptureService.RowSignatures.count(false) == 0, "Counts")
+
+            let frame = NSRect(x: 0, y: 0, width: 10, height: 10)
+            let rect = NSRect(x: 1, y: 2, width: 3, height: 4)
+            let area = LastCaptureRecord.AreaSelection(rect: rect, screenFrame: frame, displayID: 7)
+            assert(LastCaptureRecord.Mode.region(rect: rect, screenFrame: frame, displayID: 7).areaSelection == area, "Region area")
+            assert(LastCaptureRecord.Mode.scrolling(rect: rect, screenFrame: frame, displayID: 7).areaSelection == area, "Scrolling area")
+            assert(LastCaptureRecord.Mode.ocr(rect: rect, screenFrame: frame, displayID: 7).areaSelection == area, "OCR area")
+            assert(LastCaptureRecord.Mode.fullscreen.areaSelection == nil, "Fullscreen has no area")
+            assert(LastCaptureRecord.Mode.window(windowID: 1, screenFrame: frame, isOCR: false).areaSelection == nil, "Window has no area")
+        }
     }
 
     // MARK: - Helpers
@@ -725,5 +1269,196 @@ enum CaptureTests {
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
             characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
         )!
+    }
+}
+
+// MARK: - Recorders For Injected System Calls
+
+/// Fake capture environment: records every system call and answers from its properties
+private final class CaptureRecorder {
+    var permitted = true
+    /// Answers used (first to last) before `permitted`
+    var answers: [Bool] = []
+    var permissionRequests: [String] = []
+    var delay = 0
+    var includeCursor = false
+    var screens: [NSScreen] = []
+    var active: NSScreen?
+    var runCountdowns = true
+    var countdowns: [(seconds: Int, screen: NSScreen?, action: () -> Void)] = []
+    var selections: [(mode: CaptureOverlayMode, delay: Int, completion: (CGImage?) -> Void)] = []
+    var events: [String] = []
+    var autoscrollImage: CGImage?
+    var repeatedRegions: [SelectedRegionInfo] = []
+    var recognizeResult: Result<RecognitionItem?, Error> = .success(nil)
+    var recognized: [CGImage] = []
+    var published: [String] = []
+    var displayIDs: [ObjectIdentifier: CGDirectDisplayID] = [:]
+    var displayImages: [CGDirectDisplayID: CGImage] = [:]
+    var capturedDisplays: [CGDirectDisplayID] = []
+    var activeShot: CaptureService.DisplayShot?
+    var regionImage: CGImage?
+    var regionCalls: [String] = []
+    var windowImage: CGImage?
+    var composited: [(screen: NSScreen, cropRect: NSRect?)] = []
+    var compositeResult: CGImage?
+
+    func environment() -> CaptureManager.Environment {
+        CaptureManager.Environment(
+            ensurePermissions: { [self] name in
+                permissionRequests.append(name)
+                return answers.isEmpty ? permitted : answers.removeFirst()
+            },
+            captureDelaySeconds: { [self] in delay },
+            includeCursor: { [self] in includeCursor },
+            screens: { [self] in screens },
+            activeScreen: { [self] in active },
+            countdown: { [self] seconds, screen, action in
+                countdowns.append((seconds, screen, action))
+                if runCountdowns { action() }
+            },
+            startSelection: { [self] in selections.append(($0, $1, $2)) },
+            startRuler: { [self] in
+                events.append("ruler")
+                $0?("ruler")
+            },
+            startColorPicker: { [self] in
+                events.append("picker")
+                $0?("#FFFFFF")
+            },
+            startAutoscroll: { [self] in
+                events.append("autoscroll")
+                $0?(autoscrollImage)
+            },
+            repeatAutoscroll: { [self] in
+                events.append("repeatAutoscroll")
+                repeatedRegions.append($0)
+            },
+            recognize: { [self] image, completion in
+                recognized.append(image)
+                completion(recognizeResult)
+            },
+            publishRecognized: { [self] in published.append($0.payload) },
+            displayID: { [self] in displayIDs[ObjectIdentifier($0)] },
+            captureDisplay: { [self] in
+                capturedDisplays.append($0)
+                return displayImages[$0]
+            },
+            captureActiveFullscreen: { [self] in
+                events.append("active")
+                return activeShot
+            },
+            captureRegion: { [self] id, rect, size in
+                regionCalls.append("\(id) \(rect) \(size)")
+                return regionImage
+            },
+            captureWindow: { [self] in
+                events.append("window \($0)")
+                return windowImage
+            },
+            captureWindowWithCursor: { [self] in
+                events.append("windowWithCursor \($0) \($1)")
+                return windowImage
+            },
+            compositeCursor: { [self] _, screen, crop in
+                composited.append((screen, crop))
+                return compositeResult
+            }
+        )
+    }
+}
+
+/// Fake countdown environment: a manually fired timer, recorded panels, monitors and delays
+private final class CountdownRecorder {
+    var cursorShows = 0
+    var active: NSScreen?
+    var timerBlock: ((Timer) -> Void)?
+    var timer: Timer?
+    var panels: [NSPanel] = []
+    var localHandler: ((NSEvent) -> NSEvent?)?
+    var globalHandler: ((NSEvent) -> Void)?
+    var removed: [String] = []
+    var delayed: [(delay: TimeInterval, item: DispatchWorkItem)] = []
+
+    func fire() {
+        if let timer = timer { timerBlock?(timer) }
+    }
+
+    func environment() -> CountdownHUDController.Environment {
+        CountdownHUDController.Environment(
+            showCursor: { [self] in cursorShows += 1 },
+            activeScreen: { [self] in active },
+            scheduleTimer: { [self] block in
+                let created = Timer(timeInterval: 1, repeats: true, block: block)
+                timerBlock = block
+                timer = created
+                return created
+            },
+            orderFront: { [self] in panels.append($0) },
+            addLocalMonitor: { [self] in
+                localHandler = $0
+                return "local"
+            },
+            addGlobalMonitor: { [self] in
+                globalHandler = $0
+                return "global"
+            },
+            removeMonitor: { [self] in removed.append($0 as? String ?? "?") },
+            onMain: { $0() },
+            afterDelay: { [self] in delayed.append(($0, $1)) }
+        )
+    }
+}
+
+/// Fake autoscroll environment: synchronous queues, queued frames and recorded scrolls, HUD and output
+private final class AutoscrollRecorder {
+    var permitted = true
+    var frames: [CGImage] = []
+    var captures = 0
+    var sleeps: [useconds_t] = []
+    var scrolls: [(delta: Int32, point: CGPoint)] = []
+    var onSleep: ((useconds_t) -> Void)?
+    var onScroll: (() -> Void)?
+    var panels: [NSPanel] = []
+    var localHandler: ((NSEvent) -> NSEvent?)?
+    var globalHandler: ((NSEvent) -> Void)?
+    var removed: [String] = []
+    var records: [LastCaptureRecord] = []
+    var processed: [CGImage] = []
+    var selection: ((SelectedRegionInfo?) -> Void)?
+
+    func environment() -> AutoscrollCaptureCoordinator.Environment {
+        AutoscrollCaptureCoordinator.Environment(
+            ensurePermissions: { [self] _ in permitted },
+            startRegionSelection: { [self] in selection = $0 },
+            primaryScreenHeight: { 1000 },
+            runInBackground: { $0() },
+            onMain: { $0() },
+            sleep: { [self] in
+                sleeps.append($0)
+                onSleep?($0)
+            },
+            captureRegion: { [self] _, _, _ in
+                captures += 1
+                return frames.isEmpty ? nil : frames.removeFirst()
+            },
+            postScroll: { [self] in
+                scrolls.append(($0, $1))
+                onScroll?()
+            },
+            scrollSpeed: { .slow },
+            orderFront: { [self] in panels.append($0) },
+            addLocalMonitor: { [self] in
+                localHandler = $0
+                return "local"
+            },
+            addGlobalMonitor: { [self] in
+                globalHandler = $0
+                return "global"
+            },
+            removeMonitor: { [self] in removed.append($0 as? String ?? "?") },
+            recordCapture: { [self] in records.append($0) },
+            process: { [self] in processed.append($0) }
+        )
     }
 }
