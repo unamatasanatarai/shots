@@ -103,18 +103,29 @@ final class CalloutTextView: NSTextView {
     /// The editing command of a ⌘ (or ⇧⌘) shortcut; nil for anything else, including ⌃ and ⌥ combinations
     static func editCommand(for event: NSEvent) -> EditCommand? {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.command), !flags.contains(.control), !flags.contains(.option) else { return nil }
+        guard isPlainCommand(flags) else { return nil }
         return editCommand(key: (event.charactersIgnoringModifiers ?? "").lowercased(), isShift: flags.contains(.shift))
+    }
+
+    /// ⌘ without ⌃ or ⌥ (⇧ allowed)
+    static func isPlainCommand(_ flags: NSEvent.ModifierFlags) -> Bool {
+        flags.contains(.command) && flags.isDisjoint(with: [.control, .option])
     }
 
     static func editCommand(key: String, isShift: Bool) -> EditCommand? {
         if key == "z" {
-            return isShift ? EditCommand.none : .revertSession
+            return undoCommand(isShift: isShift)
         }
-        if panelKeys.contains(key) {
-            return .forwardToPanel
-        }
-        return isShift ? nil : plainEditCommands[key]
+        return panelKeys.contains(key) ? .forwardToPanel : plainEditCommand(key: key, isShift: isShift)
+    }
+
+    static func undoCommand(isShift: Bool) -> EditCommand {
+        isShift ? EditCommand.none : .revertSession
+    }
+
+    /// ⌘C / ⌘X / ⌘V / ⌘A; with ⇧ none of them
+    static func plainEditCommand(key: String, isShift: Bool) -> EditCommand? {
+        isShift ? nil : plainEditCommands[key]
     }
 
     /// False when the shortcut is not handled here (a panel key outside an editor panel)
