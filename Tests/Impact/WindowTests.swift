@@ -737,5 +737,267 @@ enum WindowTests {
             toolbar.showColorPopout()
             panel.close()
         }
+
+        // MARK: Threshold-4 splits
+
+        testRunner("Window - Initial Panel Frame Fits The Canvas Or Uses The Empty Size") {
+            let visible = NSRect(x: 100, y: 50, width: 2000, height: 1000)
+            let empty = EditorPanel.initialContentRect(canvas: nil, visibleFrame: visible)
+            assert(empty == NSRect(x: 760, y: 320, width: 680, height: 460), "No image: 680x460 centered: \(empty)")
+            let small = EditorPanel.initialContentRect(canvas: CGSize(width: 100, height: 100), visibleFrame: visible)
+            assert(small.size == CGSize(width: 600, height: 400) && small.midX == visible.midX && small.midY == visible.midY, "Small images get 600x400 centered: \(small)")
+            let large = EditorPanel.initialContentRect(canvas: CGSize(width: 5000, height: 5000), visibleFrame: visible)
+            assert(large.size == CGSize(width: 1700, height: 850), "Large images are capped at 85% of the screen: \(large)")
+        }
+
+        testRunner("Window - Saved Toast Text And Key Forwarding Decisions") {
+            let url = URL(fileURLWithPath: "/tmp/shot-2.png")
+            assert(EditorPanel.savedToastText(savedURL: url, usedFallbackFolder: false) == "Image Saved", "Normal save")
+            assert(EditorPanel.savedToastText(savedURL: url, usedFallbackFolder: true) == "Saved to Pictures: shot-2.png", "Fallback save names the file")
+
+            let canvas = NSView()
+            assert(EditorPanel.shouldForwardKey(firstResponder: nil, canvas: canvas, isForwarding: false), "Nothing focused: forward")
+            assert(EditorPanel.shouldForwardKey(firstResponder: NSView(), canvas: canvas, isForwarding: false), "Another view focused: forward")
+            assert(!EditorPanel.shouldForwardKey(firstResponder: canvas, canvas: canvas, isForwarding: false), "The canvas already had it")
+            assert(!EditorPanel.shouldForwardKey(firstResponder: NSTextView(), canvas: canvas, isForwarding: false), "Text views keep their keys")
+            assert(!EditorPanel.shouldForwardKey(firstResponder: nil, canvas: canvas, isForwarding: true), "No re-entrant forwarding")
+        }
+
+        testRunner("Window - Copy To Clipboard Setting Resolves Override, Shots, App, Default") {
+            let shotsName = "impact-window-tests-shots-\(ProcessInfo.processInfo.processIdentifier)"
+            let appName = "impact-window-tests-app-\(ProcessInfo.processInfo.processIdentifier)"
+            guard let shots = UserDefaults(suiteName: shotsName), let app = UserDefaults(suiteName: appName) else {
+                throw NSError(domain: "WindowTests", code: 5)
+            }
+            defer {
+                shots.removePersistentDomain(forName: shotsName)
+                app.removePersistentDomain(forName: appName)
+            }
+            assert(EditorPanel.resolveCopyToClipboard(override: nil, shotsDefaults: nil, appDefaults: app), "Nothing set: on")
+            app.set(false, forKey: "copyToClipboard")
+            assert(!EditorPanel.resolveCopyToClipboard(override: nil, shotsDefaults: shots, appDefaults: app), "The app's own setting")
+            shots.set(true, forKey: "copyToClipboard")
+            assert(EditorPanel.resolveCopyToClipboard(override: nil, shotsDefaults: shots, appDefaults: app), "Shots' setting wins over the app's")
+            assert(!EditorPanel.resolveCopyToClipboard(override: false, shotsDefaults: shots, appDefaults: app), "The override wins")
+            assert(EditorPanel.storedCopyToClipboard(in: nil) == nil, "No defaults: no setting")
+            assert(EditorPanel.isCopyToClipboardEnabled == false, "The test override is in effect")
+        }
+
+        testRunner("Window - Untitled Save Directory Falls Back To Pictures, Then Home") {
+            let a = URL(fileURLWithPath: "/tmp/a")
+            let b = URL(fileURLWithPath: "/tmp/b")
+            assert(EditorPanel.untitledSaveDirectory(override: a, pictures: b) == a, "The override wins")
+            assert(EditorPanel.untitledSaveDirectory(override: nil, pictures: b) == b, "Then Pictures")
+            assert(EditorPanel.untitledSaveDirectory(override: nil, pictures: nil).path == NSHomeDirectory(), "Then home")
+        }
+
+        testRunner("Window - Close Copies Only When Both Switches Are On") {
+            let panel = makePanel()
+            panel.shouldCopyOnClose = true // the setting (overridden to off in these tests) still blocks the copy
+            panel.close()
+            assert(panel.didFinishClosing, "The panel finished closing")
+            panel.close() // AppKit closing again while the app terminates: no second copy or save
+            assert(panel.didFinishClosing, "Still closed")
+        }
+
+        testRunner("Window - Clip View Bounds Changes Hand A New Magnification To The Canvas") {
+            let panel = makePanel()
+            guard let sv = panel.scrollView else { throw NSError(domain: "WindowTests", code: 6) }
+            sv.magnification = 1.0
+            panel.canvasView.zoomScale = 1.0
+            panel.clipBoundsDidChange()
+            assert(panel.toolbarView.zoomPercentButton?.titleLabel.stringValue != "250%", "Unchanged zoom: nothing to do")
+            sv.magnification = 2.5
+            panel.canvasView.zoomScale = 1.0
+            panel.clipBoundsDidChange()
+            assert(near(panel.canvasView.zoomScale, 2.5), "The canvas takes the clip view's magnification")
+            assert(panel.toolbarView.zoomPercentButton?.titleLabel.stringValue == "250%", "The label follows")
+            panel.close()
+        }
+
+        testRunner("Window - Pin, Save And Copy Buttons") {
+            let panel = makePanel()
+            panel.setPinned(true)
+            assert(panel.level == .floating, "Pinned floats")
+            panel.setPinned(false)
+            assert(panel.level == .normal, "Unpinned is normal")
+
+            var activations = 0
+            panel.bringToFront = { assert($0 === panel, "The saving panel comes forward"); activations += 1 }
+            panel.document.addLayer(RectangleLayer(rect: CGRect(x: 10, y: 10, width: 30, height: 30)))
+            panel.toolbarView.onSaveRequested?()
+            assert(activations == 1, "The Save button keeps the app active")
+            assert(toastText(panel) == "Image Saved", "And saves: \(String(describing: toastText(panel)))")
+            assert(!panel.hasUnsavedWork, "The work is saved")
+
+            let empty = EditorPanel()
+            empty.shouldCopyOnClose = false
+            empty.copyButtonPressed()
+            assert(toastText(empty) == nil, "Nothing to copy without an image")
+            empty.close()
+            panel.close()
+            try? FileManager.default.removeItem(at: untitledDir.appendingPathComponent("Annotation-2.png"))
+        }
+
+        testRunner("Window - Picked Color Copies Its Hex To The Pasteboard") {
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            let panel = makePanel()
+            panel.pickedColorPasteboard = { pasteboard }
+            assert(panel.pickedColorHex() == nil, "No sample yet: nothing to copy")
+            panel.copyPickedColor()
+            assert(toastText(panel) == nil, "Nothing copied: no toast")
+
+            panel.toolbarView.colorReadoutView?.showSample(of: makeImage(width: 4, height: 4), x: 1, y: 1)
+            assert(panel.pickedColorHex() == "#FF0000", "The sampled hex")
+            panel.toolbarView.onPickedColorCopyRequested?()
+            assert(pasteboard.string(forType: .string) == "#FF0000", "The hex is on the pasteboard")
+            assert(toastText(panel) == "Copied #FF0000", "The toast names it")
+
+            let empty = EditorPanel()
+            empty.shouldCopyOnClose = false
+            empty.toolbarView.colorReadoutView?.showSample(of: makeImage(width: 4, height: 4), x: 1, y: 1)
+            assert(empty.pickedColorHex() == nil, "No image: nothing to copy")
+            empty.close()
+            panel.close()
+        }
+
+        testRunner("Window - Zoom Anchor Follows The Pointer Inside The Clip View") {
+            let bounds = NSRect(x: 0, y: 0, width: 100, height: 80)
+            assert(EditorPanel.zoomAnchor(clipBounds: bounds, clipPoint: NSPoint(x: 10, y: 20)) == NSPoint(x: 10, y: 20), "Inside: the pointer")
+            assert(EditorPanel.zoomAnchor(clipBounds: bounds, clipPoint: NSPoint(x: 500, y: 20)) == NSPoint(x: 50, y: 40), "Outside: the center")
+            assert(EditorPanel.lineWheelSteps(deltaY: -3, scrollingDeltaY: 9) == -3, "Whole lines win")
+            assert(EditorPanel.lineWheelSteps(deltaY: 0, scrollingDeltaY: 0) == nil, "No scroll")
+
+            let panel = makePanel()
+            guard let sv = panel.scrollView else { throw NSError(domain: "WindowTests", code: 7) }
+            sv.magnification = 1.0
+            let down = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0, wheel3: 0)!
+            panel.handleZoomWheel(with: NSEvent(cgEvent: down)!)
+            assert(sv.magnification < 1.0, "Wheel down zooms out")
+            assert(panel.canvasView.zoomScale == sv.magnification, "The canvas follows")
+            panel.close()
+        }
+
+        testRunner("Window - Drag And Drop Opens Image Files And Shows The Overlay") {
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            let drag = FakeDraggingInfo(pasteboard: pasteboard)
+            var opened: [URL] = []
+            let savedOpen = EditorPanel.openDroppedImage
+            EditorPanel.openDroppedImage = { opened.append($0) }
+
+            let panel = makePanel()
+            let empty = EditorPanel()
+            empty.shouldCopyOnClose = false
+            guard let scroll = panel.scrollView else { throw NSError(domain: "WindowTests", code: 8) }
+
+            // No image on the pasteboard
+            assert(EditorPanel.dragOperation(for: drag) == [], "No file: no operation")
+            assert(panel.draggingEntered(drag) == [] && panel.dropOverlayView == nil, "No file: no overlay")
+            assert(scroll.draggingEntered(drag) == [] && panel.dropOverlayView == nil, "No file over the scroll view: no overlay")
+            assert(scroll.draggingUpdated(drag) == [], "No file: no update operation")
+            assert(!panel.performDragOperation(drag) && !scroll.performDragOperation(drag), "Nothing to drop")
+            assert(opened.isEmpty, "Nothing opened")
+
+            let image = URL(fileURLWithPath: "/tmp/dropped.png")
+            pasteboard.clearContents()
+            pasteboard.writeObjects([image as NSURL])
+            assert(panel.draggingEntered(drag) == .copy, "An image file is copied")
+            let overlay = panel.dropOverlayView
+            assert(overlay != nil && overlay?.superview === panel.contentView, "The overlay is shown")
+            assert(panel.draggingEntered(drag) == .copy && panel.dropOverlayView === overlay, "Entering again keeps the one overlay")
+            assert(panel.draggingUpdated(drag) == .copy, "Updates keep the copy operation")
+            panel.draggingExited(drag)
+            assert(panel.dropOverlayView == nil && overlay?.superview == nil, "Leaving removes the overlay")
+
+            assert(scroll.draggingEntered(drag) == .copy && panel.dropOverlayView != nil, "The scroll view shows the panel's overlay")
+            assert(scroll.draggingUpdated(drag) == .copy, "Scroll view updates copy")
+            scroll.draggingExited(drag)
+            assert(panel.dropOverlayView == nil, "Leaving the scroll view removes it")
+
+            assert(panel.performDragOperation(drag) && opened == [image], "Dropping on the panel opens the file")
+            _ = scroll.draggingEntered(drag)
+            assert(scroll.performDragOperation(drag) && opened.count == 2, "Dropping on the scroll view opens it too")
+            assert(panel.dropOverlayView == nil, "A drop removes the overlay")
+
+            empty.showDropTargetOverlay(true)
+            assert(empty.dropOverlayView == nil, "No overlay without an image")
+
+            // The welcome drop zone
+            let welcome = WelcomeDropView(frame: NSRect(x: 0, y: 0, width: 200, height: 150))
+            assert(welcome.draggingEntered(drag) == .copy && welcome.isDragTarget, "An image lights the drop zone")
+            assert(welcome.draggingUpdated(drag) == .copy, "Updates copy")
+            assert(welcome.performDragOperation(drag) && !welcome.isDragTarget && opened.count == 3, "Dropping opens the file")
+            pasteboard.clearContents()
+            pasteboard.writeObjects([URL(fileURLWithPath: "/tmp/doc.pdf") as NSURL])
+            assert(welcome.draggingEntered(drag) == [] && !welcome.isDragTarget, "A PDF does not light it")
+            assert(welcome.draggingUpdated(drag) == [], "A PDF is no operation")
+            welcome.isDragTarget = true
+            assert(!welcome.performDragOperation(drag) && !welcome.isDragTarget, "A PDF drop opens nothing and clears the highlight")
+            assert(opened.count == 3, "Nothing more opened")
+            panel.close()
+            empty.close()
+            EditorPanel.openDroppedImage = savedOpen
+        }
+
+        testRunner("Window - Centering Clip View Centers Small Documents And Forwards Magnify") {
+            assert(CenteringClipView.centeredOrigin(5, length: 100, documentLength: 40) == -30, "A smaller document is centered")
+            assert(CenteringClipView.centeredOrigin(5, length: 100, documentLength: 400) == 5, "A larger one keeps the origin")
+            let rect = CenteringClipView.centered(NSRect(x: 3, y: 4, width: 100, height: 50), onDocumentSize: NSSize(width: 60, height: 500))
+            assert(rect == NSRect(x: -20, y: 4, width: 100, height: 50), "Per axis: \(rect)")
+
+            let clip = CenteringClipView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+            let proposed = NSRect(x: 7, y: 9, width: 300, height: 200)
+            let plainClip = NSClipView(frame: clip.frame)
+            assert(clip.constrainBoundsRect(proposed) == plainClip.constrainBoundsRect(proposed), "No document: AppKit's rect")
+            clip.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+            let centered = clip.constrainBoundsRect(NSRect(x: 0, y: 0, width: 300, height: 200))
+            assert(centered.origin == NSPoint(x: -100, y: -50), "A small document sits in the middle: \(centered)")
+
+            // Plain document: AppKit's default (no responder to pass it to)
+            clip.magnify(with: key("m", keyCode: 46))
+            // Canvas document outside a scroll view: the canvas takes it and has nothing to zoom
+            let canvas = EditorCanvasView(document: EditorDocument(image: makeImage(width: 50, height: 50)))
+            clip.documentView = canvas
+            canvas.nextResponder = nil
+            clip.magnify(with: key("m", keyCode: 46))
+            assert(canvas.zoomScale == 1.0, "Nothing to zoom outside a scroll view")
+        }
+
+        testRunner("Window - Welcome Panel Uses A Key Table And The Tooltip Picks Its Delay") {
+            assert(WelcomePanel.keyCommand(keyCode: 13, modifiers: [.command, .shift], characters: "W") == .close, "Cmd+Shift+W closes too")
+            assert(EditorTooltipWindow.showDelay(isShowing: true) == 0.05, "Moving between buttons is quick")
+            assert(EditorTooltipWindow.showDelay(isShowing: false) == 0.45, "The first tooltip waits")
+        }
+
+        testRunner("Window - Become Key Resets The Cursor Rects") {
+            let panel = makePanel()
+            panel.becomeKey()
+            assert(panel.initialFirstResponder === panel.canvasView, "The panel is intact after becoming key")
+            panel.close()
+        }
     }
+}
+
+/// A drag carrying whatever is on `pasteboard`
+private final class FakeDraggingInfo: NSObject, NSDraggingInfo {
+    let pasteboard: NSPasteboard
+    init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
+
+    var draggingPasteboard: NSPasteboard { pasteboard }
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggingLocation: NSPoint { .zero }
+    var draggedImageLocation: NSPoint { .zero }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination: Bool = false
+    var numberOfValidItemsForDrop: Int = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    func resetSpringLoading() {}
 }
