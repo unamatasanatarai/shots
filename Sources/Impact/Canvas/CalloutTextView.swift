@@ -73,43 +73,63 @@ final class CalloutTextView: NSTextView {
     // The app has no Edit menu, so standard editing shortcuts are mapped here
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Key equivalents are offered to every view in the window; only the focused editor acts on them
-        guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.command), !flags.contains(.control), !flags.contains(.option) else {
+        guard window?.firstResponder === self, let command = Self.editCommand(for: event) else {
             return super.performKeyEquivalent(with: event)
         }
-        let key = (event.charactersIgnoringModifiers ?? "").lowercased()
-        let isShift = flags.contains(.shift)
+        return perform(command, event: event) || super.performKeyEquivalent(with: event)
+    }
 
-        switch key {
-        case "c" where !isShift:
-            copy(nil)
-            return true
-        case "x" where !isShift:
-            cut(nil)
-            return true
-        case "v" where !isShift:
-            pasteAsPlainText(nil)
-            return true
-        case "a" where !isShift:
-            selectAll(nil)
-            return true
-        case "z":
-            // No keystroke undo: ⌘Z takes back the whole session, ⇧⌘Z has nothing to redo
-            if !isShift {
-                session?.revertCalloutSession()
-            }
-            return true
-        case "=", "+", "-", "_", "0", "1", "o":
-            // Zoom and open keep working while typing
-            if let panel = window as? EditorPanel {
-                panel.keyDown(with: event)
-                return true
-            }
-            return super.performKeyEquivalent(with: event)
-        default:
-            return super.performKeyEquivalent(with: event)
+    enum EditCommand {
+        case copy, cut, paste, selectAll
+        /// ⌘Z takes back the whole session (no keystroke undo)
+        case revertSession
+        /// ⇧⌘Z has nothing to redo
+        case none
+        /// Zoom and open keep working while typing
+        case forwardToPanel
+    }
+
+    private static let plainEditCommands: [String: EditCommand] = ["c": .copy, "x": .cut, "v": .paste, "a": .selectAll]
+    private static let panelKeys: Set<String> = ["=", "+", "-", "_", "0", "1", "o"]
+
+    private static let editActions: [EditCommand: (CalloutTextView) -> Void] = [
+        .copy: { $0.copy(nil) },
+        .cut: { $0.cut(nil) },
+        .paste: { $0.pasteAsPlainText(nil) },
+        .selectAll: { $0.selectAll(nil) },
+        .revertSession: { $0.session?.revertCalloutSession() }
+    ]
+
+    /// The editing command of a ⌘ (or ⇧⌘) shortcut; nil for anything else, including ⌃ and ⌥ combinations
+    static func editCommand(for event: NSEvent) -> EditCommand? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command), !flags.contains(.control), !flags.contains(.option) else { return nil }
+        return editCommand(key: (event.charactersIgnoringModifiers ?? "").lowercased(), isShift: flags.contains(.shift))
+    }
+
+    static func editCommand(key: String, isShift: Bool) -> EditCommand? {
+        if key == "z" {
+            return isShift ? EditCommand.none : .revertSession
         }
+        if panelKeys.contains(key) {
+            return .forwardToPanel
+        }
+        return isShift ? nil : plainEditCommands[key]
+    }
+
+    /// False when the shortcut is not handled here (a panel key outside an editor panel)
+    private func perform(_ command: EditCommand, event: NSEvent) -> Bool {
+        if command == .forwardToPanel {
+            return forwardToPanel(event)
+        }
+        Self.editActions[command]?(self)
+        return true
+    }
+
+    private func forwardToPanel(_ event: NSEvent) -> Bool {
+        guard let panel = window as? EditorPanel else { return false }
+        panel.keyDown(with: event)
+        return true
     }
 
     override func magnify(with event: NSEvent) {

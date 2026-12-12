@@ -18,12 +18,12 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     private var snapshotSerialAtMouseDown = 0
     private var didDragSinceMouseDown = false
     private var isSpacePressed: Bool = false
-    private var isShiftPressed: Bool = false
+    private(set) var isShiftPressed: Bool = false
     var hoveredLayer: AnnotationLayer?
     var hoverOutlineLayer: AnnotationLayer?
     var hoverAlpha: CGFloat = 0.0
     private var canvasTrackingArea: NSTrackingArea?
-    private var currentMouseCanvasPoint: CGPoint?
+    private(set) var currentMouseCanvasPoint: CGPoint?
     /// Canvas origin `currentMouseCanvasPoint` was computed against: when the elastic canvas grows left/down,
     /// the same pointer position maps to a different canvas point
     private var pointerCanvasOrigin: CGPoint = .zero
@@ -45,7 +45,7 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     // Zoom & Pan
     public var zoomScale: CGFloat = 1.0
     public var onCloseRequested: (() -> Void)?
-    private var isRightPanning: Bool = false
+    private(set) var isRightPanning: Bool = false
     private var rightPanStartWindowPoint: NSPoint = .zero
 
     // In-place callout/text editing
@@ -142,17 +142,28 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     private func remapPointerAfterOriginChange() {
         let newOrigin = document.activeCanvasBounds.origin
         defer { pointerCanvasOrigin = newOrigin }
-        guard let point = currentMouseCanvasPoint, newOrigin != pointerCanvasOrigin || window != nil else { return }
+        guard let point = currentMouseCanvasPoint, needsPointerRemap(to: newOrigin) else { return }
         // Mid-gesture the pointer may be dragged past the view; mouseDragged owns the point then, so only shift it
         if let window, !isGestureInProgress {
-            let viewPoint = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            currentMouseCanvasPoint = visibleRect.contains(viewPoint) ? canvasPoint(fromViewPoint: viewPoint) : nil
+            currentMouseCanvasPoint = livePointerCanvasPoint(in: window)
         } else {
-            currentMouseCanvasPoint = CGPoint(
-                x: point.x + newOrigin.x - pointerCanvasOrigin.x,
-                y: point.y + newOrigin.y - pointerCanvasOrigin.y
-            )
+            currentMouseCanvasPoint = Self.shift(point, from: pointerCanvasOrigin, to: newOrigin)
         }
+    }
+
+    private func needsPointerRemap(to newOrigin: CGPoint) -> Bool {
+        newOrigin != pointerCanvasOrigin || window != nil
+    }
+
+    /// The live pointer as a canvas point; nil when it is outside the visible part of the canvas
+    private func livePointerCanvasPoint(in window: NSWindow) -> CGPoint? {
+        let viewPoint = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return visibleRect.contains(viewPoint) ? canvasPoint(fromViewPoint: viewPoint) : nil
+    }
+
+    /// The same view position expressed against a moved canvas origin
+    static func shift(_ point: CGPoint, from oldOrigin: CGPoint, to newOrigin: CGPoint) -> CGPoint {
+        CGPoint(x: point.x + newOrigin.x - oldOrigin.x, y: point.y + newOrigin.y - oldOrigin.y)
     }
 
     /// Repaints the area of a canvas-space rect (e.g. a moving brush preview)
@@ -190,12 +201,22 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
 
         // Switching to any other tool finishes the session; the new tool stays active
         document.onActiveToolChanged = { [weak self] tool in
-            if tool != .select {
-                self?.clearCropSelection()
-            }
-            guard let self = self, !self.isEndingCalloutEditing, tool != .callout, tool != .text, tool != .arrowText, self.isEditingCallout else { return }
-            self.finishCalloutEditing(switchToSelect: false)
+            self?.activeToolDidChange(tool)
         }
+    }
+
+    /// Switching to any other tool finishes the session; the new tool stays active
+    func activeToolDidChange(_ tool: LayerType) {
+        if tool != .select {
+            clearCropSelection()
+        }
+        guard !isEndingCalloutEditing, !Self.isTextTool(tool), isEditingCallout else { return }
+        finishCalloutEditing(switchToSelect: false)
+    }
+
+    /// Tools that create a text editing session: switching to one keeps the current session open
+    static func isTextTool(_ tool: LayerType) -> Bool {
+        [.callout, .text, .arrowText].contains(tool)
     }
 
     /// Dynamically loads a new document into this canvas view
@@ -245,111 +266,142 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     // MARK: - Drawing Pipeline (Section 6)
 
     /// Draws everything above the image (which is layer contents underneath): filters, annotations, editing UI
-    fileprivate func drawAnnotations(_ dirtyRect: NSRect) {
+    func drawAnnotations(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
 
         context.saveGState()
 
         // Translate origin according to activeCanvasBounds to anchor image
-        let offsetX = -document.activeCanvasBounds.origin.x
-        let offsetY = -document.activeCanvasBounds.origin.y
-        context.translateBy(x: offsetX, y: offsetY)
+        let origin = document.activeCanvasBounds.origin
+        context.translateBy(x: -origin.x, y: -origin.y)
         // Layers entirely outside the repainted area are skipped (with room for shadows)
-        let visibleCanvasRect = dirtyRect.offsetBy(dx: -offsetX, dy: -offsetY).insetBy(dx: -12, dy: -12)
+        let visibleCanvasRect = dirtyRect.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -12, dy: -12)
 
-        // 2a. Draw Blur / Pixelate Layers (always UNDER spotlight overlay)
-        for layer in document.layers where layer.isVisible {
-            if let filter = layer as? FilterLayer, filter.filterMode != .spotlight,
-               filter.getBoundingBox().intersects(visibleCanvasRect) {
-                // When actively dragging/moving an existing blur layer, don't draw its blurred image mid-drag
-                if activeDraggingLayer?.id != filter.id {
-                    filter.applyFilter(to: document.originalImage, canvasBounds: document.activeCanvasBounds, in: context)
-                }
-            }
+        // 2a. Blur / Pixelate layers (always UNDER the spotlight overlay)
+        drawBlurFilters(in: context, visibleRect: visibleCanvasRect)
+        // 2b. Spotlight overlay (always ON TOP of blur layers)
+        drawSpotlightOverlay(in: context)
+        // 3. Vector layers (shapes, arrows, dimension, counter) sorted by zIndex
+        drawVectorLayers(vectorLayersToDraw(visibleRect: visibleCanvasRect), in: context)
+        // 4. Blur highlight / translucent rectangle during live drag creation or move
+        drawLiveBlurHighlights(in: context)
+        // 5. Active selection handles & UI
+        drawSelectionHandles(in: context)
+        // 5b. Crop selection: dims everything outside it, annotations included, as the crop removes them
+        drawCropSelection(in: context)
+        // 6. Brush outline preview (highlighter or pen)
+        drawBrushPreviewIfNeeded(in: context)
+
+        context.restoreGState()
+    }
+
+    private func applyFilter(_ filter: FilterLayer, in context: CGContext) {
+        filter.applyFilter(to: document.originalImage, canvasBounds: document.activeCanvasBounds, in: context)
+    }
+
+    /// Blur / pixelate layers; one being dragged is not drawn blurred mid-drag
+    private func drawBlurFilters(in context: CGContext, visibleRect: CGRect) {
+        let filters = document.layers.compactMap { Self.visibleBlurFilter($0, in: visibleRect) }
+        for filter in filters where activeDraggingLayer?.id != filter.id {
+            applyFilter(filter, in: context)
         }
+    }
 
-        // 2b. Draw Spotlight Overlay (always ON TOP of blur layers)
-        // Combine any live creating spotlight with the existing spotlight overlay so there is only one unified overlay
+    /// The layer as a visible blur / pixelate filter that reaches into `rect`, else nil
+    static func visibleBlurFilter(_ layer: AnnotationLayer, in rect: CGRect) -> FilterLayer? {
+        guard layer.isVisible, let filter = layer as? FilterLayer, filter.filterMode != .spotlight,
+              filter.getBoundingBox().intersects(rect) else { return nil }
+        return filter
+    }
+
+    /// A blur / pixelate filter (not the spotlight)
+    static func isBlurFilter(_ layer: AnnotationLayer) -> Bool {
+        (layer as? FilterLayer).map { $0.filterMode != .spotlight } ?? false
+    }
+
+    /// The spotlight being drawn right now, if any
+    var liveSpotlight: FilterLayer? {
+        guard let live = activeCreatingLayer as? FilterLayer, live.filterMode == .spotlight else { return nil }
+        return live
+    }
+
+    /// Combines a live creating spotlight with the existing spotlight overlay, so there is only one unified overlay
+    private func drawSpotlightOverlay(in context: CGContext) {
+        let liveRect = liveSpotlight?.rects.first
         var drawnSpotlight = false
         for layer in document.layers where layer.isVisible {
-            if let filter = layer as? FilterLayer, filter.filterMode == .spotlight {
-                drawnSpotlight = true
-                if let liveSpotlight = activeCreatingLayer as? FilterLayer, liveSpotlight.filterMode == .spotlight, let liveRect = liveSpotlight.rects.first {
-                    let combinedRects = filter.rects + [liveRect]
-                    let combined = FilterLayer(
-                        rects: combinedRects,
-                        filterMode: .spotlight,
-                        intensity: filter.intensity,
-                        color: filter.color,
-                        strokeWidth: filter.strokeWidth,
-                        cornerRadius: filter.cornerRadius
-                    )
-                    combined.applyFilter(to: document.originalImage, canvasBounds: document.activeCanvasBounds, in: context)
-                } else {
-                    filter.applyFilter(to: document.originalImage, canvasBounds: document.activeCanvasBounds, in: context)
-                }
-            }
+            guard let filter = layer as? FilterLayer, filter.filterMode == .spotlight else { continue }
+            drawnSpotlight = true
+            applyFilter(Self.spotlight(filter, adding: liveRect), in: context)
         }
         if !drawnSpotlight {
-            if let liveFilter = activeCreatingLayer as? FilterLayer, liveFilter.filterMode == .spotlight {
-                liveFilter.applyFilter(to: document.originalImage, canvasBounds: document.activeCanvasBounds, in: context)
-            } else if document.activeTool == .spotlight {
-                let emptySpotlight = FilterLayer(rects: [], filterMode: .spotlight)
-                emptySpotlight.applyFilter(to: document.originalImage, canvasBounds: document.activeCanvasBounds, in: context)
-            }
+            drawStandaloneSpotlight(in: context)
         }
+    }
 
-        // 3. Sort AnnotationLayer array by zIndex & draw vector layers
-        var allLayers = document.layers.filter { layer in
-            if !layer.isVisible { return false }
-            if !layer.getBoundingBox().intersects(visibleCanvasRect) { return false }
-            if layer.id == activeDraggingLayer?.id, let f = layer as? FilterLayer, f.filterMode != .spotlight {
-                return false
-            }
-            return true
+    /// The spotlight with one more hole (a copy); the spotlight itself when there is none to add
+    static func spotlight(_ filter: FilterLayer, adding hole: CGRect?) -> FilterLayer {
+        guard let hole else { return filter }
+        return FilterLayer(
+            rects: filter.rects + [hole],
+            filterMode: .spotlight,
+            intensity: filter.intensity,
+            color: filter.color,
+            strokeWidth: filter.strokeWidth,
+            cornerRadius: filter.cornerRadius
+        )
+    }
+
+    /// No spotlight layer yet: the one being drawn, or the empty dim overlay while the spotlight tool is active
+    private func drawStandaloneSpotlight(in context: CGContext) {
+        if let live = liveSpotlight {
+            applyFilter(live, in: context)
+        } else if document.activeTool == .spotlight {
+            applyFilter(FilterLayer(rects: [], filterMode: .spotlight), in: context)
         }
-        if let live = activeCreatingLayer {
-            if !(live is FilterLayer && (live as! FilterLayer).filterMode != .spotlight) {
-                allLayers.append(live)
-            }
+    }
+
+    /// Visible vector layers in the repainted area plus the live one, by zIndex (blur filters draw elsewhere)
+    func vectorLayersToDraw(visibleRect: CGRect) -> [AnnotationLayer] {
+        var allLayers = document.layers.filter { isDrawnAsVector($0, visibleIn: visibleRect) }
+        if let live = activeCreatingLayer, !Self.isBlurFilter(live) {
+            allLayers.append(live)
         }
         allLayers.sort { $0.zIndex < $1.zIndex }
+        return allLayers
+    }
 
-        // 3. Draw Vector Layers (Shapes, Arrows, Dimension, Counter)
+    private func isDrawnAsVector(_ layer: AnnotationLayer, visibleIn rect: CGRect) -> Bool {
+        guard layer.isVisible, layer.getBoundingBox().intersects(rect) else { return false }
+        // A blur filter being dragged shows only its highlight
+        return !(layer.id == activeDraggingLayer?.id && Self.isBlurFilter(layer))
+    }
+
+    private func drawVectorLayers(_ layers: [AnnotationLayer], in context: CGContext) {
         let nsCtx = NSGraphicsContext(cgContext: context, flipped: true)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsCtx
-
-        for layer in allLayers {
+        for layer in layers {
             layer.draw(in: context, scale: zoomScale)
         }
-
         NSGraphicsContext.restoreGraphicsState()
+    }
 
-        // 4. Draw Blur Highlight / Translucent Rectangle (During live drag creation or move)
-        if let liveBlur = activeCreatingLayer as? FilterLayer, liveBlur.filterMode != .spotlight {
-            for r in liveBlur.rects {
-                drawBlurHighlight(rect: r, in: context)
-            }
+    /// Translucent highlight over a blur filter being created or moved
+    private func drawLiveBlurHighlights(in context: CGContext) {
+        let blurs = [activeCreatingLayer, activeDraggingLayer].compactMap { $0 as? FilterLayer }.filter { $0.filterMode != .spotlight }
+        for r in blurs.flatMap({ $0.rects }) {
+            drawBlurHighlight(rect: r, in: context)
         }
-        if let draggingBlur = activeDraggingLayer as? FilterLayer, draggingBlur.filterMode != .spotlight {
-            for r in draggingBlur.rects {
-                drawBlurHighlight(rect: r, in: context)
-            }
-        }
+    }
 
-        // 5. Draw Active Selection Handles & UI
-        drawSelectionHandles(in: context)
+    private var isBrushTool: Bool {
+        document.activeTool == .highlighter || document.activeTool == .pen
+    }
 
-        // 5b. Crop selection: dims everything outside it, annotations included, as the crop removes them
-        drawCropSelection(in: context)
-
-        // 6. Draw Brush Outline Preview (Highlighter or Pen)
-        if (document.activeTool == .highlighter || document.activeTool == .pen), activeCreatingLayer == nil, let pt = currentMouseCanvasPoint {
-            drawBrushOutline(at: pt, in: context, strokeWidth: brushPreviewWidth)
-        }
-
-        context.restoreGState()
+    private func drawBrushPreviewIfNeeded(in context: CGContext) {
+        guard isBrushTool, activeCreatingLayer == nil, let pt = currentMouseCanvasPoint else { return }
+        drawBrushOutline(at: pt, in: context, strokeWidth: brushPreviewWidth)
     }
 
     private static let checkerboardPatternColor: CGColor = {
@@ -390,100 +442,121 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         context.saveGState()
 
         // 1. Crisp hover indicator for all annotation elements (instant, no fade, razor-sharp)
-        if let target = hoverOutlineLayer,
-           target.isVisible,
-           document.layers.contains(where: { $0 === target }),
-           !selectedLayers.contains(where: { $0.id == target.id }) {
-            if let path = hoverPath(for: target) {
-                context.saveGState()
+        drawHoverOutline(in: context, selectedLayers: selectedLayers)
 
-                // Crisp vibrant macOS accent blue stroke
-                context.setStrokeColor(Self.selectionAccentCGColor)
-                context.setLineWidth(1.5)
-                context.setLineJoin(.round)
-                context.setLineCap(.round)
-                context.addPath(path)
-                context.strokePath()
-
-                context.restoreGState()
-            }
-        }
-
-        guard !selectedLayers.isEmpty else {
-            context.restoreGState()
-            return
-        }
-
-        context.setStrokeColor(Self.selectionAccentCGColor)
-        context.setLineWidth(1.5)
-
-        for layer in selectedLayers {
-            let box = layer.getBoundingBox()
-
-            // Draw handles
-            let handleRadius: CGFloat = 4.5
-            let handlePoints: [CGPoint]
-            if let rectLayer = layer as? RectangleLayer {
-                handlePoints = rectLayer.getHandlePoints()
-            } else if let ellipseLayer = layer as? EllipseLayer {
-                handlePoints = ellipseLayer.getHandlePoints()
-            } else if let arrow = layer as? ArrowLayer {
-                handlePoints = [arrow.start, arrow.bendHandle, arrow.end]
-            } else if let line = layer as? LineLayer {
-                handlePoints = [line.start, line.end]
-            } else if let dim = layer as? DimensionLayer {
-                handlePoints = [dim.start, dim.end]
-            } else if let callout = layer as? CalloutLayer {
-                // Handles are hidden while the callout's text is being edited
-                handlePoints = callout.id == calloutSession?.layer.id ? [] : [callout.tailTip]
-            } else if layer is TextLayer {
-                handlePoints = []
-            } else if let counter = layer as? CounterLayer {
-                // Square rounded handle located on the tip of the peak
-                let p = counter.getPeakPoint()
-                let side: CGFloat = 8.5
-                let handleRect = CGRect(x: p.x - side / 2.0, y: p.y - side / 2.0, width: side, height: side)
-                let handlePath = CGPath(roundedRect: handleRect, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
-
-                context.setFillColor(Self.handleFillCGColor)
-                context.addPath(handlePath)
-                context.fillPath()
-
-                context.setStrokeColor(Self.counterHandleBorderCGColor)
-                context.setLineWidth(1.2)
-                context.addPath(handlePath)
-                context.strokePath()
-                continue
-            } else if layer is HighlighterLayer || layer is PenLayer {
-                // Freehand strokes cannot be scaled, only moved: drop control handles
-                handlePoints = []
-            } else if let filter = layer as? FilterLayer {
-                if filter.filterMode == .spotlight {
-                    handlePoints = filter.getHandlePointsForSelected()
-                } else {
-                    handlePoints = filter.getHandlePoints()
-                }
-            } else {
-                handlePoints = [
-                    CGPoint(x: box.minX, y: box.minY),
-                    CGPoint(x: box.maxX, y: box.minY),
-                    CGPoint(x: box.maxX, y: box.maxY),
-                    CGPoint(x: box.minX, y: box.maxY)
-                ]
-            }
-
-            for handlePoint in handlePoints {
-                let p = Self.keepOnCanvas(handlePoint, inset: handleRadius + 0.75, canvas: document.activeCanvasBounds)
-                let handleRect = CGRect(x: p.x - handleRadius, y: p.y - handleRadius, width: handleRadius * 2, height: handleRadius * 2)
-                context.setFillColor(Self.handleFillCGColor)
-                context.fillEllipse(in: handleRect)
-                context.setStrokeColor(Self.selectionAccentCGColor)
-                context.setLineWidth(1.5)
-                context.strokeEllipse(in: handleRect)
+        if !selectedLayers.isEmpty {
+            context.setStrokeColor(Self.selectionAccentCGColor)
+            context.setLineWidth(1.5)
+            for layer in selectedLayers {
+                drawHandles(for: layer, in: context)
             }
         }
 
         context.restoreGState()
+    }
+
+    /// The hovered layer that gets an outline: visible, still in the document and not selected
+    func hoverOutlineTarget(selectedLayers: [AnnotationLayer]) -> AnnotationLayer? {
+        guard let target = hoverOutlineLayer, target.isVisible,
+              document.layers.contains(where: { $0 === target }),
+              !selectedLayers.contains(where: { $0.id == target.id }) else { return nil }
+        return target
+    }
+
+    private func drawHoverOutline(in context: CGContext, selectedLayers: [AnnotationLayer]) {
+        guard let target = hoverOutlineTarget(selectedLayers: selectedLayers), let path = hoverPath(for: target) else { return }
+        context.saveGState()
+        // Crisp vibrant macOS accent blue stroke
+        context.setStrokeColor(Self.selectionAccentCGColor)
+        context.setLineWidth(1.5)
+        context.setLineJoin(.round)
+        context.setLineCap(.round)
+        context.addPath(path)
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private func drawHandles(for layer: AnnotationLayer, in context: CGContext) {
+        if let counter = layer as? CounterLayer {
+            drawCounterHandle(counter, in: context)
+            return
+        }
+        let handleRadius: CGFloat = 4.5
+        for handlePoint in handlePoints(for: layer) {
+            let p = Self.keepOnCanvas(handlePoint, inset: handleRadius + 0.75, canvas: document.activeCanvasBounds)
+            let handleRect = CGRect(x: p.x - handleRadius, y: p.y - handleRadius, width: handleRadius * 2, height: handleRadius * 2)
+            context.setFillColor(Self.handleFillCGColor)
+            context.fillEllipse(in: handleRect)
+            context.setStrokeColor(Self.selectionAccentCGColor)
+            context.setLineWidth(1.5)
+            context.strokeEllipse(in: handleRect)
+        }
+    }
+
+    /// Square rounded handle located on the tip of the peak
+    private func drawCounterHandle(_ counter: CounterLayer, in context: CGContext) {
+        let p = counter.getPeakPoint()
+        let side: CGFloat = 8.5
+        let handleRect = CGRect(x: p.x - side / 2.0, y: p.y - side / 2.0, width: side, height: side)
+        let handlePath = CGPath(roundedRect: handleRect, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+
+        context.setFillColor(Self.handleFillCGColor)
+        context.addPath(handlePath)
+        context.fillPath()
+
+        context.setStrokeColor(Self.counterHandleBorderCGColor)
+        context.setLineWidth(1.2)
+        context.addPath(handlePath)
+        context.strokePath()
+    }
+
+    /// Where the round selection handles of `layer` are drawn
+    func handlePoints(for layer: AnnotationLayer) -> [CGPoint] {
+        if let callout = layer as? CalloutLayer {
+            // Handles are hidden while the callout's text is being edited
+            return callout.id == calloutSession?.layer.id ? [] : [callout.tailTip]
+        }
+        return Self.shapeHandlePoints(layer) ?? Self.endpointHandlePoints(layer) ?? Self.boxHandlePoints(layer.getBoundingBox())
+    }
+
+    static func shapeHandlePoints(_ layer: AnnotationLayer) -> [CGPoint]? {
+        if let rectLayer = layer as? RectangleLayer {
+            return rectLayer.getHandlePoints()
+        }
+        if let ellipseLayer = layer as? EllipseLayer {
+            return ellipseLayer.getHandlePoints()
+        }
+        if let filter = layer as? FilterLayer {
+            return filter.filterMode == .spotlight ? filter.getHandlePointsForSelected() : filter.getHandlePoints()
+        }
+        return nil
+    }
+
+    static func endpointHandlePoints(_ layer: AnnotationLayer) -> [CGPoint]? {
+        if let arrow = layer as? ArrowLayer {
+            return [arrow.start, arrow.bendHandle, arrow.end]
+        }
+        if let line = layer as? LineLayer {
+            return [line.start, line.end]
+        }
+        if let dim = layer as? DimensionLayer {
+            return [dim.start, dim.end]
+        }
+        return hasNoHandles(layer) ? [] : nil
+    }
+
+    /// Text boxes have no handles; freehand strokes cannot be scaled, only moved
+    static func hasNoHandles(_ layer: AnnotationLayer) -> Bool {
+        layer is TextLayer || isFreehand(layer)
+    }
+
+    static func boxHandlePoints(_ box: CGRect) -> [CGPoint] {
+        [
+            CGPoint(x: box.minX, y: box.minY),
+            CGPoint(x: box.maxX, y: box.minY),
+            CGPoint(x: box.maxX, y: box.maxY),
+            CGPoint(x: box.minX, y: box.maxY)
+        ]
     }
 
     // MARK: - Canvas Coordinate Mapping
@@ -1109,146 +1182,187 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     var onPartialRepaint: ((CGRect?) -> Void)?
 
     override public func mouseUp(with event: NSEvent) {
-        if cropGesture != nil {
-            if case .creating = cropGesture, let selection = cropSelection,
-               document.normalizedCropRect(selection) == nil {
-                cropSelection = nil // too small to crop to
-            }
-            cropGesture = nil
-            updateCursorForPoint(canvasPoint(from: event))
-            needsDisplay = true
+        if finishCropGesture(event) {
             return
         }
-        if let callout = pendingEditCallout {
-            pendingEditCallout = nil
-            // The mouseDown drag snapshot is a no-op; the editing session records its own step
-            document.discardLastSnapshot()
-            activeDraggingLayer = nil
-            beginCalloutEditing(callout, isNew: false, caretAt: canvasPoint(from: event))
-        }
+        beginPendingCalloutEdit(event)
         if let creating = activeCreatingLayer {
-            if let counter = creating as? CounterLayer {
-                document.counterStep = counter.value + 1
-                document.addLayer(counter)
-                document.selectLayer(counter)
-            } else if let callout = creating as? CalloutLayer {
-                // Appended without addLayer's snapshot: the editing session records one undo step when it ends
-                let preSession = document.layers.map { $0.clone() }
-                document.layers.append(callout)
-                activeCreatingLayer = nil
-                document.computeElasticBounds()
-                beginCalloutEditing(callout, isNew: true, preSession: preSession)
-            } else if let textLayer = creating as? TextLayer {
-                let preSession = document.layers.map { $0.clone() }
-                document.layers.append(textLayer)
-                activeCreatingLayer = nil
-                document.computeElasticBounds()
-                beginCalloutEditing(textLayer, isNew: true, preSession: preSession)
-            } else {
-                var isValidSize = true
-
-                if let arrow = creating as? ArrowLayer {
-                    let dx = arrow.end.x - arrow.start.x
-                    let dy = arrow.end.y - arrow.start.y
-                    let distSq = dx * dx + dy * dy
-                    isValidSize = distSq >= 100.0
-
-                    if isValidSize && document.activeTool == .arrowText {
-                        let preSession = document.layers.map { $0.clone() }
-                        document.layers.append(arrow)
-
-                        let len = sqrt(distSq)
-                        let ux = dx / len
-                        let uy = dy / len
-                        let oppX = -ux
-                        let oppY = -uy
-
-                        let bodySize = TextLayer.bodySize(for: "")
-                        let hw = bodySize.width / 2.0
-                        let hh = bodySize.height / 2.0
-                        let gap: CGFloat = 12.0
-                        let rayDist = min(hw / max(abs(oppX), 0.0001), hh / max(abs(oppY), 0.0001))
-                        let totalDist = rayDist + gap
-                        let textCenter = CGPoint(
-                            x: arrow.start.x + oppX * totalDist,
-                            y: arrow.start.y + oppY * totalDist
-                        )
-
-                        let textLayer = TextLayer(center: textCenter, color: document.activeColor)
-                        document.layers.append(textLayer)
-                        activeCreatingLayer = nil
-                        document.computeElasticBounds()
-                        beginCalloutEditing(textLayer, isNew: true, preSession: preSession)
-                        (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                        activeDraggingLayer = nil
-                        activeHandleIndex = nil
-                        activeDraggingRectIndex = nil
-                        initialRectForDrag = nil
-                        currentMouseCanvasPoint = canvasPoint(from: event)
-                        updateCursorForPoint(canvasPoint(from: event))
-                        needsDisplay = true
-                        return
-                    }
-                } else if let rect = creating as? RectangleLayer {
-                    isValidSize = rect.rect.width >= 6.0 && rect.rect.height >= 6.0
-                } else if let ellipse = creating as? EllipseLayer {
-                    isValidSize = ellipse.rect.width >= 6.0 && ellipse.rect.height >= 6.0
-                } else if let line = creating as? LineLayer {
-                    let dx = line.end.x - line.start.x
-                    let dy = line.end.y - line.start.y
-                    isValidSize = dx * dx + dy * dy >= 36.0
-                } else if let dim = creating as? DimensionLayer {
-                    // Any measurable distance is valid (1 px included); only a zero-length click is not
-                    let dx = dim.end.x - dim.start.x
-                    let dy = dim.end.y - dim.start.y
-                    isValidSize = dx * dx + dy * dy >= 1.0
-                } else if let filter = creating as? FilterLayer {
-                    isValidSize = filter.rects.first.map { $0.width >= 6.0 && $0.height >= 6.0 } ?? false
-                } else if let pen = creating as? PenLayer {
-                    isValidSize = !pen.points.isEmpty
-                } else if let hl = creating as? HighlighterLayer {
-                    isValidSize = !hl.points.isEmpty
-                }
-
-                if isValidSize {
-                    if let filter = creating as? FilterLayer, filter.filterMode == .spotlight, let newHole = filter.rects.first {
-                        if let existingSpotlight = document.layers.first(where: { ($0 as? FilterLayer)?.filterMode == .spotlight }) as? FilterLayer {
-                            document.saveSnapshot()
-                            existingSpotlight.rects.append(newHole)
-                            existingSpotlight.selectedRectIndex = existingSpotlight.rects.count - 1
-                            document.selectLayer(existingSpotlight)
-                            document.computeElasticBounds()
-                        } else {
-                            filter.selectedRectIndex = 0
-                            document.addLayer(filter)
-                            document.selectLayer(filter)
-                        }
-                    } else {
-                        document.addLayer(creating)
-                        document.selectLayer(creating)
-                    }
-                } else if let filter = creating as? FilterLayer, filter.filterMode == .spotlight {
-                    // Clicking on the overlay without creating a valid rectangle cancels tool to "Select (V)"
-                    document.cleanupEmptySpotlight()
-                    if document.activeTool != .select {
-                        document.activeTool = .select
-                    }
-                }
+            if finishCreating(creating, event: event) {
+                return
             }
             activeCreatingLayer = nil
             (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
         }
-        if activeDraggingLayer != nil, !didDragSinceMouseDown,
-           document.snapshotSerial == snapshotSerialAtMouseDown + 1 {
+        if activeDraggingLayer != nil {
+            discardNoOpPressSnapshot()
+        }
+        finishMouseGesture(at: canvasPoint(from: event))
+    }
+
+    /// Ends a crop gesture (a selection too small to crop to is dropped); false when there is none
+    private func finishCropGesture(_ event: NSEvent) -> Bool {
+        guard cropGesture != nil else { return false }
+        if case .creating = cropGesture, let selection = cropSelection,
+           document.normalizedCropRect(selection) == nil {
+            cropSelection = nil // too small to crop to
+        }
+        cropGesture = nil
+        updateCursorForPoint(canvasPoint(from: event))
+        needsDisplay = true
+        return true
+    }
+
+    /// A click on the selected callout/text body that never turned into a drag: starts editing its text
+    private func beginPendingCalloutEdit(_ event: NSEvent) {
+        guard let callout = pendingEditCallout else { return }
+        pendingEditCallout = nil
+        // The mouseDown drag snapshot is a no-op; the editing session records its own step
+        document.discardLastSnapshot()
+        activeDraggingLayer = nil
+        beginCalloutEditing(callout, isNew: false, caretAt: canvasPoint(from: event))
+    }
+
+    /// A press that never dragged changed nothing: drops the snapshot it took
+    private func discardNoOpPressSnapshot() {
+        if !didDragSinceMouseDown, document.snapshotSerial == snapshotSerialAtMouseDown + 1 {
             document.discardLastSnapshot()
         }
+    }
+
+    private func clearDragState() {
         activeDraggingLayer = nil
         activeHandleIndex = nil
         activeDraggingRectIndex = nil
         initialRectForDrag = nil
-        currentMouseCanvasPoint = canvasPoint(from: event)
-        updateCursorForPoint(canvasPoint(from: event))
+    }
+
+    private func finishMouseGesture(at point: CGPoint) {
+        clearDragState()
+        currentMouseCanvasPoint = point
+        updateCursorForPoint(point)
         needsDisplay = true
+    }
+
+    /// Commits the layer drawn by this gesture. True when the gesture is already fully finished (arrow + text)
+    private func finishCreating(_ creating: AnnotationLayer, event: NSEvent) -> Bool {
+        if let counter = creating as? CounterLayer {
+            document.counterStep = counter.value + 1
+            document.addLayer(counter)
+            document.selectLayer(counter)
+            return false
+        }
+        if let editable = creating as? TextEditableLayer {
+            beginEditingNewTextLayer(editable, preSession: document.layers.map { $0.clone() })
+            return false
+        }
+        if let arrow = creating as? ArrowLayer, Self.isValidCreationSize(arrow), document.activeTool == .arrowText {
+            beginArrowText(for: arrow)
+            finishMouseGesture(at: canvasPoint(from: event))
+            return true
+        }
+        commitCreatedLayer(creating)
+        return false
+    }
+
+    /// Appended without addLayer's snapshot: the editing session records one undo step when it ends
+    private func beginEditingNewTextLayer(_ layer: TextEditableLayer, preSession: [AnnotationLayer]) {
+        document.layers.append(layer)
+        activeCreatingLayer = nil
+        document.computeElasticBounds()
+        beginCalloutEditing(layer, isNew: true, preSession: preSession)
+    }
+
+    /// Arrow + Text: keeps the arrow and opens a text box behind its start
+    private func beginArrowText(for arrow: ArrowLayer) {
+        let preSession = document.layers.map { $0.clone() }
+        document.layers.append(arrow)
+        let center = Self.arrowTextCenter(start: arrow.start, end: arrow.end, bodySize: TextLayer.bodySize(for: ""))
+        beginEditingNewTextLayer(TextLayer(center: center, color: document.activeColor), preSession: preSession)
+        (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
+    }
+
+    /// Center of an empty text box placed 12 pt beyond the arrow's start, on the side away from its end
+    static func arrowTextCenter(start: CGPoint, end: CGPoint, bodySize: CGSize) -> CGPoint {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let len = sqrt(dx * dx + dy * dy)
+        let oppX = -dx / len
+        let oppY = -dy / len
+        let hw = bodySize.width / 2.0
+        let hh = bodySize.height / 2.0
+        let gap: CGFloat = 12.0
+        let rayDist = min(hw / max(abs(oppX), 0.0001), hh / max(abs(oppY), 0.0001))
+        let totalDist = rayDist + gap
+        return CGPoint(x: start.x + oppX * totalDist, y: start.y + oppY * totalDist)
+    }
+
+    private func commitCreatedLayer(_ creating: AnnotationLayer) {
+        if Self.isValidCreationSize(creating) {
+            commitValidLayer(creating)
+        } else if let filter = creating as? FilterLayer, filter.filterMode == .spotlight {
+            // Clicking on the overlay without creating a valid rectangle cancels tool to "Select (V)"
+            document.cleanupEmptySpotlight()
+            if document.activeTool != .select {
+                document.activeTool = .select
+            }
+        }
+    }
+
+    private func commitValidLayer(_ creating: AnnotationLayer) {
+        guard let filter = creating as? FilterLayer, filter.filterMode == .spotlight, let newHole = filter.rects.first else {
+            document.addLayer(creating)
+            document.selectLayer(creating)
+            return
+        }
+        addSpotlightHole(newHole, from: filter)
+    }
+
+    /// A new spotlight hole joins the existing spotlight; the first one becomes the spotlight layer
+    private func addSpotlightHole(_ newHole: CGRect, from filter: FilterLayer) {
+        if let existingSpotlight = document.layers.first(where: { ($0 as? FilterLayer)?.filterMode == .spotlight }) as? FilterLayer {
+            document.saveSnapshot()
+            existingSpotlight.rects.append(newHole)
+            existingSpotlight.selectedRectIndex = existingSpotlight.rects.count - 1
+            document.selectLayer(existingSpotlight)
+            document.computeElasticBounds()
+        } else {
+            filter.selectedRectIndex = 0
+            document.addLayer(filter)
+            document.selectLayer(filter)
+        }
+    }
+
+    /// Whether a just-drawn layer is big enough to keep (a stray click draws nothing)
+    static func isValidCreationSize(_ layer: AnnotationLayer) -> Bool {
+        for check in creationSizeChecks {
+            if let valid = check(layer) {
+                return valid
+            }
+        }
+        return true
+    }
+
+    /// One check per layer type: nil when the layer is not of that type
+    private static let creationSizeChecks: [(AnnotationLayer) -> Bool?] = [
+        { ($0 as? ArrowLayer).map { distanceSquared($0.start, $0.end) >= 100.0 } },
+        { ($0 as? RectangleLayer).map { isValidBox($0.rect) } },
+        { ($0 as? EllipseLayer).map { isValidBox($0.rect) } },
+        { ($0 as? LineLayer).map { distanceSquared($0.start, $0.end) >= 36.0 } },
+        // Any measurable distance is valid (1 px included); only a zero-length click is not
+        { ($0 as? DimensionLayer).map { distanceSquared($0.start, $0.end) >= 1.0 } },
+        { ($0 as? FilterLayer).map { $0.rects.first.map(isValidBox) ?? false } },
+        { ($0 as? PenLayer).map { !$0.points.isEmpty } },
+        { ($0 as? HighlighterLayer).map { !$0.points.isEmpty } }
+    ]
+
+    static func isValidBox(_ rect: CGRect) -> Bool {
+        rect.width >= 6.0 && rect.height >= 6.0
+    }
+
+    static func distanceSquared(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        return dx * dx + dy * dy
     }
 
     // MARK: - Right-Click Pan Support
@@ -1350,7 +1464,7 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     private func moveBrushPreview(to point: CGPoint?) {
         let previous = currentMouseCanvasPoint
         currentMouseCanvasPoint = point
-        guard document.activeTool == .highlighter || document.activeTool == .pen else { return }
+        guard isBrushTool else { return }
         let radius = brushPreviewWidth / 2.0 + 4.0
         for p in [previous, point].compactMap({ $0 }) {
             setNeedsDisplay(canvasRect: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
@@ -1376,63 +1490,110 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     }
 
     func hoverPath(for layer: AnnotationLayer) -> CGPath? {
+        if let filter = layer as? FilterLayer {
+            return spotlightHoverPath(filter)
+        }
+        if Self.isFreehand(layer) {
+            return Self.freehandHoverPath(layer)
+        }
+        return Self.vectorHoverPath(layer)
+    }
+
+    /// Outline of a layer that is neither a filter nor freehand; unknown kinds get their rounded bounding box
+    static func vectorHoverPath(_ layer: AnnotationLayer) -> CGPath {
+        strokeHoverPath(layer) ?? shapeHoverPath(layer) ?? textHoverPath(layer)
+            ?? CGPath(roundedRect: layer.getBoundingBox(), cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+    }
+
+    static func isFreehand(_ layer: AnnotationLayer) -> Bool {
+        layer is HighlighterLayer || layer is PenLayer
+    }
+
+    static func strokeHoverPath(_ layer: AnnotationLayer) -> CGPath? {
         if let counter = layer as? CounterLayer {
             return counter.pathForTeardrop()
-        } else if let arrow = layer as? ArrowLayer {
+        }
+        if let arrow = layer as? ArrowLayer {
             return arrow.pathForArrow()
-        } else if let line = layer as? LineLayer {
+        }
+        if let line = layer as? LineLayer {
             let path = CGMutablePath()
             path.move(to: line.start)
             path.addLine(to: line.end)
             return path
-        } else if let rectLayer = layer as? RectangleLayer {
-            let r = rectLayer.rect
-            let effectiveRadius = max(0.0, min(rectLayer.cornerRadius, min(r.width / 2.0, r.height / 2.0)))
-            return CGPath(roundedRect: r, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
-        } else if let ellipseLayer = layer as? EllipseLayer {
-            return CGPath(ellipseIn: ellipseLayer.rect, transform: nil)
-        } else if let hl = layer as? HighlighterLayer {
-            return hl.hoverOutlinePath()
-        } else if let pen = layer as? PenLayer {
-            return pen.hoverOutlinePath()
-        } else if let filter = layer as? FilterLayer {
-            // Blur tool must have NO OUTLINE. Zero outline. Never outline.
-            guard filter.filterMode == .spotlight else { return nil }
-            let path = CGMutablePath()
-            let rectsToOutline: [CGRect]
-            if filter.rects.count > 1, let pt = currentMouseCanvasPoint, let idx = filter.rectIndex(at: pt) ?? filter.hitTestHandle(point: pt).map({ $0 / 8 }) {
-                rectsToOutline = [filter.rects[idx]]
-            } else {
-                rectsToOutline = filter.rects
-            }
-            for r in rectsToOutline {
-                guard r.width > 0 && r.height > 0 else { continue }
-                let effectiveRadius = max(0.0, min(filter.cornerRadius, min(r.width / 2.0, r.height / 2.0)))
-                path.addPath(CGPath(roundedRect: r, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil))
-            }
-            return path.isEmpty ? nil : path
-        } else if let callout = layer as? CalloutLayer {
-            return callout.pathForCallout()
-        } else if let textLayer = layer as? TextLayer {
-            return CGPath(roundedRect: textLayer.bodyRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
-        } else if let dim = layer as? DimensionLayer {
-            let path = CGMutablePath()
-            path.move(to: dim.start)
-            path.addLine(to: dim.end)
-            let angle = atan2(dim.end.y - dim.start.y, dim.end.x - dim.start.x)
-            let perp = angle + .pi / 2.0
-            let tickHalf: CGFloat = 7.0
-            let s1 = CGPoint(x: dim.start.x - tickHalf * cos(perp), y: dim.start.y - tickHalf * sin(perp))
-            let s2 = CGPoint(x: dim.start.x + tickHalf * cos(perp), y: dim.start.y + tickHalf * sin(perp))
-            path.move(to: s1); path.addLine(to: s2)
-            let e1 = CGPoint(x: dim.end.x - tickHalf * cos(perp), y: dim.end.y - tickHalf * sin(perp))
-            let e2 = CGPoint(x: dim.end.x + tickHalf * cos(perp), y: dim.end.y + tickHalf * sin(perp))
-            path.move(to: e1); path.addLine(to: e2)
-            return path
-        } else {
-            let box = layer.getBoundingBox()
-            return CGPath(roundedRect: box, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
         }
+        return nil
+    }
+
+    /// Freehand strokes outline their stroke (nil when it has no outline)
+    static func freehandHoverPath(_ layer: AnnotationLayer) -> CGPath? {
+        if let hl = layer as? HighlighterLayer {
+            return hl.hoverOutlinePath()
+        }
+        return (layer as? PenLayer)?.hoverOutlinePath()
+    }
+
+    static func shapeHoverPath(_ layer: AnnotationLayer) -> CGPath? {
+        if let rectLayer = layer as? RectangleLayer {
+            return roundedRectPath(rectLayer.rect, cornerRadius: rectLayer.cornerRadius)
+        }
+        if let ellipseLayer = layer as? EllipseLayer {
+            return CGPath(ellipseIn: ellipseLayer.rect, transform: nil)
+        }
+        if let dim = layer as? DimensionLayer {
+            return dimensionHoverPath(dim)
+        }
+        return nil
+    }
+
+    static func textHoverPath(_ layer: AnnotationLayer) -> CGPath? {
+        if let callout = layer as? CalloutLayer {
+            return callout.pathForCallout()
+        }
+        if let textLayer = layer as? TextLayer {
+            return CGPath(roundedRect: textLayer.bodyRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+        }
+        return nil
+    }
+
+    /// A rounded rect whose corner radius never exceeds half its shorter side
+    static func roundedRectPath(_ r: CGRect, cornerRadius: CGFloat) -> CGPath {
+        let effectiveRadius = max(0.0, min(cornerRadius, min(r.width / 2.0, r.height / 2.0)))
+        return CGPath(roundedRect: r, cornerWidth: effectiveRadius, cornerHeight: effectiveRadius, transform: nil)
+    }
+
+    /// The measuring line with its perpendicular end ticks
+    static func dimensionHoverPath(_ dim: DimensionLayer) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: dim.start)
+        path.addLine(to: dim.end)
+        let angle = atan2(dim.end.y - dim.start.y, dim.end.x - dim.start.x)
+        let perp = angle + .pi / 2.0
+        let tickHalf: CGFloat = 7.0
+        let s1 = CGPoint(x: dim.start.x - tickHalf * cos(perp), y: dim.start.y - tickHalf * sin(perp))
+        let s2 = CGPoint(x: dim.start.x + tickHalf * cos(perp), y: dim.start.y + tickHalf * sin(perp))
+        path.move(to: s1); path.addLine(to: s2)
+        let e1 = CGPoint(x: dim.end.x - tickHalf * cos(perp), y: dim.end.y - tickHalf * sin(perp))
+        let e2 = CGPoint(x: dim.end.x + tickHalf * cos(perp), y: dim.end.y + tickHalf * sin(perp))
+        path.move(to: e1); path.addLine(to: e2)
+        return path
+    }
+
+    /// Blur tool must have NO OUTLINE. Zero outline. Never outline. The spotlight outlines its holes
+    /// (only the one under the pointer when it has several)
+    func spotlightHoverPath(_ filter: FilterLayer) -> CGPath? {
+        guard filter.filterMode == .spotlight else { return nil }
+        let path = CGMutablePath()
+        for r in spotlightRectsToOutline(filter) where r.width > 0 && r.height > 0 {
+            path.addPath(Self.roundedRectPath(r, cornerRadius: filter.cornerRadius))
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    private func spotlightRectsToOutline(_ filter: FilterLayer) -> [CGRect] {
+        guard filter.rects.count > 1, let pt = currentMouseCanvasPoint,
+              let idx = filter.rectIndex(at: pt) ?? filter.hitTestHandle(point: pt).map({ $0 / 8 }) else { return filter.rects }
+        return [filter.rects[idx]]
     }
 
     func clearHoverStateImmediately() {
@@ -1498,18 +1659,17 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
 
     override public func resetCursorRects() {
         super.resetCursorRects()
-        if isEditingCallout {
-            // CalloutTextView adds its own I-beam rect over the text box
-            addCursorRect(bounds, cursor: .arrow)
-            return
+        // While editing, CalloutTextView adds its own I-beam rect over the text box
+        addCursorRect(bounds, cursor: isEditingCallout ? .arrow : Self.cursorRectCursor(for: document.activeTool))
+    }
+
+    /// The canvas-wide cursor rect for a tool
+    static func cursorRectCursor(for tool: LayerType) -> NSCursor {
+        switch tool {
+        case .select: return .arrow
+        case .callout: return .iBeam
+        default: return .crosshair
         }
-        let cursor: NSCursor
-        switch document.activeTool {
-        case .select: cursor = .arrow
-        case .callout: cursor = .iBeam
-        default: cursor = .crosshair
-        }
-        addCursorRect(bounds, cursor: cursor)
     }
 
     override public func cursorUpdate(with event: NSEvent) {
@@ -1517,145 +1677,142 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         updateCursorForPoint(point)
     }
 
-    private func cursorForHandle(on layer: AnnotationLayer, handleIndex: Int) -> NSCursor {
+    func cursorForHandle(on layer: AnnotationLayer, handleIndex: Int) -> NSCursor {
         if layer is RectangleLayer || layer is FilterLayer {
-            let subIdx = handleIndex % 8
-            switch subIdx {
-            case 0, 4:
-                return NSCursor.sleekResizeDiagonalNWSE
-            case 2, 6:
-                return NSCursor.sleekResizeDiagonalNESW
-            case 1, 5:
-                return NSCursor.sleekResizeUpDown
-            case 3, 7:
-                return NSCursor.sleekResizeLeftRight
-            default:
-                return NSCursor.sleekResizeDiagonalNWSE
-            }
+            return Self.boxHandleCursor(handleIndex % 8)
         }
         if layer is EllipseLayer {
-            switch handleIndex {
-            case 0, 2: // Top and Bottom handles: vertical resize
-                return NSCursor.sleekResizeUpDown
-            case 1, 3: // Right and Left handles: horizontal resize
-                return NSCursor.sleekResizeLeftRight
-            default:
-                return NSCursor.sleekResizeUpDown
-            }
+            return Self.ellipseHandleCursor(handleIndex)
         }
-        if let line = layer as? LineLayer {
-            return directionalResizeCursor(from: line.start, to: line.end)
-        }
-        if let arrow = layer as? ArrowLayer {
-            return directionalResizeCursor(from: arrow.start, to: arrow.end)
-        }
-        if let dim = layer as? DimensionLayer {
-            return directionalResizeCursor(from: dim.start, to: dim.end)
+        if let ends = Self.endpoints(of: layer) {
+            return Self.directionalResizeCursor(from: ends.start, to: ends.end)
         }
         return NSCursor.sleekMove
     }
 
-    private func directionalResizeCursor(from: CGPoint, to: CGPoint) -> NSCursor {
-        let dx = to.x - from.x
-        let dy = to.y - from.y
-        let angle = atan2(dy, dx)
-        var deg = angle * 180.0 / .pi
+    /// Resize cursors of the 8 box handles: 0 TL, 1 T, 2 TR, 3 R, 4 BR, 5 B, 6 BL, 7 L
+    private static let boxHandleCursors: [NSCursor] = [
+        .sleekResizeDiagonalNWSE, .sleekResizeUpDown, .sleekResizeDiagonalNESW, .sleekResizeLeftRight,
+        .sleekResizeDiagonalNWSE, .sleekResizeUpDown, .sleekResizeDiagonalNESW, .sleekResizeLeftRight
+    ]
+
+    static func boxHandleCursor(_ index: Int) -> NSCursor {
+        boxHandleCursors.indices.contains(index) ? boxHandleCursors[index] : .sleekResizeDiagonalNWSE
+    }
+
+    /// Ellipse handles: 0 top and 2 bottom resize vertically, 1 right and 3 left horizontally
+    static func ellipseHandleCursor(_ index: Int) -> NSCursor {
+        index == 1 || index == 3 ? .sleekResizeLeftRight : .sleekResizeUpDown
+    }
+
+    static func endpoints(of layer: AnnotationLayer) -> (start: CGPoint, end: CGPoint)? {
+        if let line = layer as? LineLayer {
+            return (line.start, line.end)
+        }
+        if let arrow = layer as? ArrowLayer {
+            return (arrow.start, arrow.end)
+        }
+        if let dim = layer as? DimensionLayer {
+            return (dim.start, dim.end)
+        }
+        return nil
+    }
+
+    static func directionalResizeCursor(from: CGPoint, to: CGPoint) -> NSCursor {
+        let angle = atan2(to.y - from.y, to.x - from.x)
+        return axisCursor(forDegrees: normalizedAxisDegrees(angle * 180.0 / .pi))
+    }
+
+    /// An angle folded into (-90, 90]: a line and its reverse share an axis
+    static func normalizedAxisDegrees(_ degrees: CGFloat) -> CGFloat {
+        var deg = degrees
         while deg < -90 { deg += 180 }
         while deg > 90 { deg -= 180 }
+        return deg
+    }
+
+    static func axisCursor(forDegrees deg: CGFloat) -> NSCursor {
         if deg > -22.5 && deg <= 22.5 {
             return NSCursor.sleekResizeLeftRight
-        } else if deg > 67.5 || deg <= -67.5 {
-            return NSCursor.sleekResizeUpDown
-        } else if deg > 22.5 && deg <= 67.5 {
-            return NSCursor.sleekResizeDiagonalNWSE
-        } else {
-            return NSCursor.sleekResizeDiagonalNESW
         }
+        if deg > 67.5 || deg <= -67.5 {
+            return NSCursor.sleekResizeUpDown
+        }
+        return deg > 22.5 ? NSCursor.sleekResizeDiagonalNWSE : NSCursor.sleekResizeDiagonalNESW
     }
 
     private func updateCursorForPoint(_ point: CGPoint) {
-        if isRightPanning {
-            NSCursor.closedHand.set()
-            return
-        }
+        cursor(at: point).set()
+    }
 
-        // While typing, the text box shows the text cursor; a click anywhere else only finishes editing
-        if let session = calloutSession {
-            if session.layer.bodyRect.contains(point) {
-                NSCursor.iBeam.set()
-            } else {
-                NSCursor.arrow.set()
-            }
-            return
-        }
+    /// The cursor for the pointer at `point`, from the most specific state to the tool's default
+    func cursor(at point: CGPoint) -> NSCursor {
+        panCursor ?? editingCursor(at: point) ?? cropCursor(at: point) ?? layerCursor(at: point)
+            ?? Self.defaultCursor(for: document.activeTool)
+    }
 
-        if document.activeTool == .select, let selection = cropSelection, activeDraggingLayer == nil {
-            if case .moving = cropGesture {
-                NSCursor.sleekMove.set()
-                return
-            }
-            switch cropHit(at: point, in: selection) {
-            case .handle(let handle):
-                cursorForCropHandle(handle).set()
-                return
-            case .inside:
-                NSCursor.sleekMove.set()
-                return
-            case .outside:
-                NSCursor.arrow.set()
-                return
-            case .annotation:
-                break // the annotation's own cursor below
-            }
-        }
+    private var panCursor: NSCursor? {
+        isRightPanning ? NSCursor.closedHand : nil
+    }
 
+    /// While typing, the text box shows the text cursor; a click anywhere else only finishes editing
+    private func editingCursor(at point: CGPoint) -> NSCursor? {
+        guard let session = calloutSession else { return nil }
+        return session.layer.bodyRect.contains(point) ? NSCursor.iBeam : NSCursor.arrow
+    }
+
+    /// Over a crop selection (Select tool): its handles, inside and outside; nil over an annotation inside it
+    private func cropCursor(at point: CGPoint) -> NSCursor? {
+        guard document.activeTool == .select, let selection = cropSelection, activeDraggingLayer == nil else { return nil }
+        if case .moving = cropGesture {
+            return NSCursor.sleekMove
+        }
+        return Self.cursor(for: cropHit(at: point, in: selection))
+    }
+
+    static func cursor(for hit: CropHit) -> NSCursor? {
+        switch hit {
+        case .handle(let handle): return cursorForCropHandle(handle)
+        case .inside: return NSCursor.sleekMove
+        case .outside: return NSCursor.arrow
+        case .annotation: return nil // the annotation's own cursor
+        }
+    }
+
+    /// Dragging a body, a handle under the pointer, or a movable layer under it
+    private func layerCursor(at point: CGPoint) -> NSCursor? {
         // While actively dragging a layer's body, maintain the sleek 4-directional move cursor
         if activeDraggingLayer != nil && activeHandleIndex == nil {
-            NSCursor.sleekMove.set()
-            return
+            return NSCursor.sleekMove
         }
+        if let handleCursor = handleCursor(at: point) {
+            return handleCursor
+        }
+        return hitsMovableLayer(at: point) ? NSCursor.sleekMove : nil
+    }
 
-        // If dragging or hovering over a handle, use appropriate sleek handle cursor
-        if let selected = document.getSelectedLayers().first,
-           let handleIndex = selected.hitTestHandle(point: point) {
-            cursorForHandle(on: selected, handleIndex: handleIndex).set()
-            return
+    /// The handle cursor of the selected layer, else of the hovered one, when the pointer is on a handle
+    private func handleCursor(at point: CGPoint) -> NSCursor? {
+        for layer in [document.getSelectedLayers().first, hoveredLayer].compactMap({ $0 }) {
+            if let handleIndex = layer.hitTestHandle(point: point) {
+                return cursorForHandle(on: layer, handleIndex: handleIndex)
+            }
         }
-        if let hovered = hoveredLayer, let handleIndex = hovered.hitTestHandle(point: point) {
-            cursorForHandle(on: hovered, handleIndex: handleIndex).set()
-            return
-        }
+        return nil
+    }
 
-        // Check if hovering over any movable layer border/body
-        if hoveredLayer != nil {
-            NSCursor.sleekMove.set()
-            return
-        }
-        let hitsMovableLayer = document.layersTopToBottom().contains { layer in
-            layer.isVisible && layer.contains(point: point)
-        }
-        if hitsMovableLayer {
-            NSCursor.sleekMove.set()
-            return
-        }
+    /// Over a hovered or visible layer, or a selected one (even if switching tools): dragging it moves it
+    private func hitsMovableLayer(at point: CGPoint) -> Bool {
+        hoveredLayer != nil
+            || document.layersTopToBottom().contains { $0.isVisible && $0.contains(point: point) }
+            || document.getSelectedLayers().contains { $0.isVisible && $0.contains(point: point) }
+    }
 
-        // Also if any already selected layer contains the point (even if switching tools), dragging it moves it
-        let hitsSelectedLayer = document.getSelectedLayers().contains { layer in
-            layer.isVisible && layer.contains(point: point)
-        }
-        if hitsSelectedLayer {
-            NSCursor.sleekMove.set()
-            return
-        }
-
-        // Default tool cursors
-        switch document.activeTool {
-        case .select:
-            NSCursor.arrow.set()
-        case .callout, .text:
-            NSCursor.iBeam.set()
-        default:
-            NSCursor.crosshair.set()
+    static func defaultCursor(for tool: LayerType) -> NSCursor {
+        switch tool {
+        case .select: return NSCursor.arrow
+        case .callout, .text: return NSCursor.iBeam
+        default: return NSCursor.crosshair
         }
     }
 
@@ -1688,12 +1845,14 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     private static let cropLineDarkCGColor = CGColor(gray: 0.0, alpha: 0.6)
     private static let cropLabelBackgroundCGColor = CGColor(gray: 0.0, alpha: 0.55)
 
-    /// Removes the crop selection without cropping
-    public func clearCropSelection() {
-        guard cropSelection != nil || cropGesture != nil else { return }
+    /// Removes the crop selection without cropping; false when there was none (nor one being started)
+    @discardableResult
+    public func clearCropSelection() -> Bool {
+        guard cropSelection != nil || cropGesture != nil else { return false }
         cropSelection = nil
         cropGesture = nil
         needsDisplay = true
+        return true
     }
 
     /// Sets the crop selection (clamped to the canvas), as a drag would; nil removes it
@@ -1719,30 +1878,55 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
 
     private func updateCropGesture(to rawPoint: CGPoint) {
         guard let gesture = cropGesture else { return }
-        let canvas = document.activeCanvasBounds
-        let point = CGPoint(x: min(max(rawPoint.x, canvas.minX), canvas.maxX),
-                            y: min(max(rawPoint.y, canvas.minY), canvas.maxY))
-        switch gesture {
-        case .pending(let start):
-            // A click stays a click until the pointer moves more than 3 pt
-            guard hypot(rawPoint.x - start.x, rawPoint.y - start.y) > 3.0 else { return }
-            cropGesture = .creating(start: start)
-            updateCropGesture(to: rawPoint)
+        if case .pending(let start) = gesture {
+            promotePendingCropGesture(start: start, to: rawPoint)
             return
-        case .creating(let start):
-            cropSelection = CGRect(x: min(start.x, point.x), y: min(start.y, point.y),
-                                   width: abs(point.x - start.x), height: abs(point.y - start.y))
-        case .resizing(let handle, let initial):
-            cropSelection = Self.resize(initial, handle: handle, to: point)
-        case .moving(let initial, let start):
-            // Moves as a whole, stopping at the canvas edges
-            var moved = initial.offsetBy(dx: rawPoint.x - start.x, dy: rawPoint.y - start.y)
-            moved.origin.x = min(max(moved.minX, canvas.minX), canvas.maxX - moved.width)
-            moved.origin.y = min(max(moved.minY, canvas.minY), canvas.maxY - moved.height)
-            cropSelection = moved
+        }
+        cropSelection = cropSelection(for: gesture, at: rawPoint)
+        if case .moving = gesture {
             NSCursor.sleekMove.set()
         }
         needsDisplay = true
+    }
+
+    /// The selection a crop gesture makes with the pointer at `rawPoint` (a pending press changes nothing)
+    private func cropSelection(for gesture: CropGesture, at rawPoint: CGPoint) -> CGRect? {
+        let canvas = document.activeCanvasBounds
+        switch gesture {
+        case .pending:
+            return cropSelection
+        case .creating(let start):
+            return Self.rect(from: start, to: Self.clamp(rawPoint, to: canvas))
+        case .resizing(let handle, let initial):
+            return Self.resize(initial, handle: handle, to: Self.clamp(rawPoint, to: canvas))
+        case .moving(let initial, let start):
+            // Moves as a whole, stopping at the canvas edges
+            return Self.move(initial, by: CGPoint(x: rawPoint.x - start.x, y: rawPoint.y - start.y), within: canvas)
+        }
+    }
+
+    /// A click stays a click until the pointer moves more than 3 pt; then it starts drawing a selection
+    private func promotePendingCropGesture(start: CGPoint, to rawPoint: CGPoint) {
+        guard hypot(rawPoint.x - start.x, rawPoint.y - start.y) > 3.0 else { return }
+        cropGesture = .creating(start: start)
+        updateCropGesture(to: rawPoint)
+    }
+
+    static func clamp(_ point: CGPoint, to rect: CGRect) -> CGPoint {
+        CGPoint(x: min(max(point.x, rect.minX), rect.maxX), y: min(max(point.y, rect.minY), rect.maxY))
+    }
+
+    /// The rect spanned by two corners
+    static func rect(from a: CGPoint, to b: CGPoint) -> CGRect {
+        CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+    }
+
+    /// Moves `rect` as a whole, stopping at the canvas edges
+    static func move(_ rect: CGRect, by delta: CGPoint, within canvas: CGRect) -> CGRect {
+        var moved = rect.offsetBy(dx: delta.x, dy: delta.y)
+        moved.origin.x = min(max(moved.minX, canvas.minX), canvas.maxX - moved.width)
+        moved.origin.y = min(max(moved.minY, canvas.minY), canvas.maxY - moved.height)
+        return moved
     }
 
     /// Handle order matches FilterLayer: 0 TL, 1 T, 2 TR, 3 R, 4 BR, 5 B, 6 BL, 7 L
@@ -1761,47 +1945,51 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
 
     /// What a press at `point` acts on while a crop selection exists
     func cropHit(at point: CGPoint, in rect: CGRect) -> CropHit {
+        if let handle = cropHandle(at: point, in: rect) {
+            return .handle(handle)
+        }
+        guard rect.contains(point) else { return .outside }
+        return hitsAnnotation(at: point) ? .annotation : .inside
+    }
+
+    /// The crop handle under `point`, if any
+    func cropHandle(at point: CGPoint, in rect: CGRect) -> Int? {
         // Hit area stays about 10 screen points at any zoom
         let radius = 10.0 / max(zoomScale, 0.01)
         // On a selection small on screen the handles would cover it all: its middle half always moves it
         let core = rect.insetBy(dx: min(radius, rect.width * 0.25), dy: min(radius, rect.height * 0.25))
+        guard !core.contains(point) else { return nil }
         let handles = Self.cropHandlePoints(of: rect)
-        if !core.contains(point),
-           let handle = handles.indices.first(where: { hypot(handles[$0].x - point.x, handles[$0].y - point.y) <= radius }) {
-            return .handle(handle)
-        }
-        guard rect.contains(point) else { return .outside }
-        let selected = document.getSelectedLayers().first
-        if selected?.hitTestHandle(point: point) != nil || selected?.contains(point: point) == true
-            || document.topLayer(at: point) != nil {
-            return .annotation
-        }
-        return .inside
+        return handles.indices.first { hypot(handles[$0].x - point.x, handles[$0].y - point.y) <= radius }
     }
 
-    private func cursorForCropHandle(_ handle: Int) -> NSCursor {
-        switch handle {
-        case 0, 4: return NSCursor.sleekResizeDiagonalNWSE
-        case 2, 6: return NSCursor.sleekResizeDiagonalNESW
-        case 1, 5: return NSCursor.sleekResizeUpDown
-        default: return NSCursor.sleekResizeLeftRight
-        }
+    /// Whether a press at `point` lands on the selected layer (body or handle) or on any annotation
+    private func hitsAnnotation(at point: CGPoint) -> Bool {
+        let selected = document.getSelectedLayers().first
+        return selected?.hitTestHandle(point: point) != nil || selected?.contains(point: point) == true
+            || document.topLayer(at: point) != nil
     }
+
+    static func cursorForCropHandle(_ handle: Int) -> NSCursor {
+        // Indices past 7 resize sideways, like the left handle
+        boxHandleCursors.indices.contains(handle) ? boxHandleCursors[handle] : NSCursor.sleekResizeLeftRight
+    }
+
+    /// Which edges each handle drags (handle order as in cropHandlePoints)
+    private static let resizeEdges: [(minX: Bool, maxX: Bool, minY: Bool, maxY: Bool)] = [
+        (true, false, true, false), (false, false, true, false), (false, true, true, false), (false, true, false, false),
+        (false, true, false, true), (false, false, false, true), (true, false, false, true), (true, false, false, false)
+    ]
 
     /// Drags one handle of `initial` to `point`, keeping the opposite side fixed (handles may cross over)
     static func resize(_ initial: CGRect, handle: Int, to point: CGPoint) -> CGRect {
-        var minX = initial.minX, maxX = initial.maxX, minY = initial.minY, maxY = initial.maxY
-        switch handle {
-        case 0: minX = point.x; minY = point.y
-        case 1: minY = point.y
-        case 2: maxX = point.x; minY = point.y
-        case 3: maxX = point.x
-        case 4: maxX = point.x; maxY = point.y
-        case 5: maxY = point.y
-        case 6: minX = point.x; maxY = point.y
-        default: minX = point.x
-        }
-        return CGRect(x: min(minX, maxX), y: min(minY, maxY), width: abs(maxX - minX), height: abs(maxY - minY))
+        // Any other index drags the left edge
+        let edges = resizeEdges.indices.contains(handle) ? resizeEdges[handle] : resizeEdges[7]
+        let minX = edges.minX ? point.x : initial.minX
+        let maxX = edges.maxX ? point.x : initial.maxX
+        let minY = edges.minY ? point.y : initial.minY
+        let maxY = edges.maxY ? point.y : initial.maxY
+        return rect(from: CGPoint(x: minX, y: minY), to: CGPoint(x: maxX, y: maxY))
     }
 
     /// Dimmed outside, a sharp dashed frame, square handles and the size label with the Enter hint below
@@ -1813,7 +2001,13 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         let px = 1.0 / max(zoomScale, 0.01) // one screen point in canvas units
 
         context.saveGState()
+        drawCropFrame(r, canvas: canvas, px: px, in: context)
+        drawCropHandles(r, canvas: canvas, px: px, in: context)
+        drawCropLabels(r, canvas: canvas, px: px, in: context)
+        context.restoreGState()
+    }
 
+    private func drawCropFrame(_ r: CGRect, canvas: CGRect, px: CGFloat, in context: CGContext) {
         let dim = CGMutablePath()
         dim.addRect(canvas)
         dim.addRect(r)
@@ -1832,35 +2026,37 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         context.setLineDash(phase: 0, lengths: [4.0 * px, 4.0 * px])
         context.stroke(frame)
         context.setLineDash(phase: 0, lengths: [])
+    }
 
-        // Square handles, sharp like the frame (hidden while the selection is being drawn)
-        if case .creating = cropGesture {} else {
-            let side = 7.0 * px
-            for p in Self.cropHandlePoints(of: r) {
-                let c = Self.keepOnCanvas(p, inset: side / 2.0, canvas: canvas)
-                let handle = CGRect(x: c.x - side / 2.0, y: c.y - side / 2.0, width: side, height: side)
-                context.setFillColor(Self.handleFillCGColor)
-                context.fill(handle)
-                context.setStrokeColor(Self.cropLineDarkCGColor)
-                context.setLineWidth(px)
-                context.stroke(handle)
-            }
+    /// Square handles, sharp like the frame (hidden while the selection is being drawn)
+    private func drawCropHandles(_ r: CGRect, canvas: CGRect, px: CGFloat, in context: CGContext) {
+        if case .creating = cropGesture {
+            return
         }
+        let side = 7.0 * px
+        for p in Self.cropHandlePoints(of: r) {
+            let c = Self.keepOnCanvas(p, inset: side / 2.0, canvas: canvas)
+            let handle = CGRect(x: c.x - side / 2.0, y: c.y - side / 2.0, width: side, height: side)
+            context.setFillColor(Self.handleFillCGColor)
+            context.fill(handle)
+            context.setStrokeColor(Self.cropLineDarkCGColor)
+            context.setLineWidth(px)
+            context.stroke(handle)
+        }
+    }
 
-        // Labels at a constant screen size: draw in a context scaled back to screen points
-        let w = Int(r.width.rounded()), h = Int(r.height.rounded())
-        let lines = ["\(w)×\(h)px", "↩ to crop"]
-        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+    /// Labels at a constant screen size: drawn in a context scaled back to screen points
+    private func drawCropLabels(_ r: CGRect, canvas: CGRect, px: CGFloat, in context: CGContext) {
+        let lines = Self.cropLabelLines(for: r)
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.white]
         let lineHeight: CGFloat = 19.0
         let widest = lines.map { NSAttributedString(string: $0, attributes: attrs).size().width + 12.0 }.max() ?? 0
         let origin = Self.cropLabelOrigin(selection: r, canvas: canvas, blockSize: CGSize(width: widest, height: lineHeight * CGFloat(lines.count)), px: px)
-        let topY = origin.y
 
         let nsCtx = NSGraphicsContext(cgContext: context, flipped: true)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsCtx
-        context.translateBy(x: origin.x, y: topY)
+        context.translateBy(x: origin.x, y: origin.y)
         context.scaleBy(x: px, y: px)
         for (i, line) in lines.enumerated() {
             let text = NSAttributedString(string: line, attributes: attrs)
@@ -1872,8 +2068,11 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
             text.draw(at: CGPoint(x: -size.width / 2.0, y: pill.midY - size.height / 2.0))
         }
         NSGraphicsContext.restoreGraphicsState()
+    }
 
-        context.restoreGState()
+    /// The size in pixels, then the Enter hint
+    static func cropLabelLines(for r: CGRect) -> [String] {
+        ["\(Int(r.width.rounded()))×\(Int(r.height.rounded()))px", "↩ to crop"]
     }
 
     /// A handle drawn at `point`, nudged inward so a handle on the canvas edge is fully visible instead of cut
@@ -1904,7 +2103,10 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
     // MARK: - Keyboard Modifiers & Shortcuts (Section 3)
 
     override public func flagsChanged(with event: NSEvent) {
-        let shift = event.modifierFlags.contains(.shift)
+        updateShiftState(event.modifierFlags.contains(.shift))
+    }
+
+    func updateShiftState(_ shift: Bool) {
         guard shift != isShiftPressed else { return }
         isShiftPressed = shift
         // Shift only changes what is drawn while a gesture is in progress
@@ -1919,71 +2121,56 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
             endCalloutEditing()
             return
         }
-
         // Esc removes a crop selection (or one being started) first, leaving everything else as it is
-        if cropSelection != nil || cropGesture != nil {
-            clearCropSelection()
+        if clearCropSelection() {
             return
         }
-
-        let wasCreating = activeCreatingLayer != nil
-        if wasCreating {
-            activeCreatingLayer = nil
-        }
-
-        let wasDragging = activeDraggingLayer != nil
-        // A press that hasn't moved yet changed nothing: drop its snapshot (mouseUp no longer can)
-        if wasDragging, !didDragSinceMouseDown, document.snapshotSerial == snapshotSerialAtMouseDown + 1 {
-            document.discardLastSnapshot()
-        }
-        if wasDragging {
-            activeDraggingLayer = nil
-            activeHandleIndex = nil
-            activeDraggingRectIndex = nil
-            initialRectForDrag = nil
-        }
-
-        let hasSelection = !document.selectedLayerIDs.isEmpty
-        let isNonPointerTool = document.activeTool != .select
-
-        if wasCreating || wasDragging || hasSelection || isNonPointerTool {
-            document.selectedLayerIDs.removeAll()
-            if document.activeTool != .select {
-                document.activeTool = .select
-            }
-            (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-            clearHoverStateImmediately()
-            needsDisplay = true
+        if escapeResetsTool() {
+            resetToSelectTool()
         } else {
-            if let panel = window as? EditorPanel {
-                panel.close()
-            } else if let win = window {
-                win.close()
-            }
-            onCloseRequested?()
+            closeEditor()
         }
+    }
+
+    /// Cancels a gesture in progress; true when Esc has something to reset (gesture, selection or tool)
+    private func escapeResetsTool() -> Bool {
+        let hadGesture = cancelGestureForEscape()
+        return hadGesture || !document.selectedLayerIDs.isEmpty || document.activeTool != .select
+    }
+
+    /// Drops the layer being drawn and the drag in progress; true when there was either
+    private func cancelGestureForEscape() -> Bool {
+        let wasCreating = activeCreatingLayer != nil
+        activeCreatingLayer = nil
+        let wasDragging = activeDraggingLayer != nil
+        if wasDragging {
+            // A press that hasn't moved yet changed nothing: drop its snapshot (mouseUp no longer can)
+            discardNoOpPressSnapshot()
+            clearDragState()
+        }
+        return wasCreating || wasDragging
+    }
+
+    private func resetToSelectTool() {
+        document.selectedLayerIDs.removeAll()
+        if document.activeTool != .select {
+            document.activeTool = .select
+        }
+        (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
+        clearHoverStateImmediately()
+        needsDisplay = true
+    }
+
+    /// Esc with nothing left to reset closes the editor (EditorPanel's own close override included)
+    private func closeEditor() {
+        window?.close()
+        onCloseRequested?()
     }
 
     @discardableResult
     public func nudgeSelectedLayers(keyCode: UInt16, isShift: Bool, isRepeat: Bool = false) -> Bool {
         let selectedLayers = document.getSelectedLayers()
-        guard !selectedLayers.isEmpty else { return false }
-
-        let step: CGFloat = isShift ? 10.0 : 1.0
-        let delta: CGPoint
-
-        switch keyCode {
-        case 123: // Left Arrow
-            delta = CGPoint(x: -step, y: 0)
-        case 124: // Right Arrow
-            delta = CGPoint(x: step, y: 0)
-        case 125: // Down Arrow
-            delta = CGPoint(x: 0, y: step)
-        case 126: // Up Arrow
-            delta = CGPoint(x: 0, y: -step)
-        default:
-            return false
-        }
+        guard !selectedLayers.isEmpty, let delta = Self.nudgeDelta(keyCode: keyCode, isShift: isShift) else { return false }
 
         if !isRepeat {
             document.saveSnapshot()
@@ -1998,133 +2185,157 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         return true
     }
 
+    /// Unit directions of the arrow keys: 123 left, 124 right, 125 down, 126 up
+    private static let nudgeDirections: [UInt16: CGPoint] = [
+        123: CGPoint(x: -1, y: 0), 124: CGPoint(x: 1, y: 0), 125: CGPoint(x: 0, y: 1), 126: CGPoint(x: 0, y: -1)
+    ]
+
+    /// How far an arrow key moves the selection (Shift: 10 pt); nil for any other key
+    static func nudgeDelta(keyCode: UInt16, isShift: Bool) -> CGPoint? {
+        guard let direction = nudgeDirections[keyCode] else { return nil }
+        let step: CGFloat = isShift ? 10.0 : 1.0
+        return CGPoint(x: direction.x * step, y: direction.y * step)
+    }
+
     override public func cancelOperation(_ sender: Any?) {
         handleEscapeKey()
     }
 
     override public func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
-            handleEscapeKey()
+        if handleNavigationKey(event) {
             return
         }
-        if event.keyCode == 48, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { // Tab
-            copyPickedColor()
-            return
-        }
-        if (event.keyCode == 36 || event.keyCode == 76), commitCropSelection() { // Return / keypad Enter
-            return
-        }
-        if event.keyCode == 123 || event.keyCode == 124 || event.keyCode == 125 || event.keyCode == 126 { // Arrow keys
-            let isShift = event.modifierFlags.contains(.shift)
-            if nudgeSelectedLayers(keyCode: event.keyCode, isShift: isShift, isRepeat: event.isARepeat) {
-                return
-            }
-        }
-        if event.keyCode == 49 { // Spacebar
+        switch event.keyCode {
+        case 49: // Spacebar
             isSpacePressed = true
-        } else if event.keyCode == 51 { // Delete / Backspace
-            if let selected = document.getSelectedLayers().first as? FilterLayer, selected.filterMode == .spotlight {
-                if selected.rects.count > 1, let idx = selected.selectedRectIndex, idx < selected.rects.count {
-                    document.saveSnapshot()
-                    selected.rects.remove(at: idx)
-                    selected.selectedRectIndex = max(0, selected.rects.count - 1)
-                    document.computeElasticBounds()
-                    clearHoverStateImmediately()
-                    needsDisplay = true
-                    return
-                }
-            }
-            document.removeSelectedLayers()
-            clearHoverStateImmediately()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "z" {
-            if event.modifierFlags.contains(.shift) {
-                performRedo()
-            } else {
-                performUndo()
-            }
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "s" {
-            (window as? EditorPanel)?.saveRequested()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "c" {
-            copySelectionOrComposition()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "x" {
-            cutSelectedLayers()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "v" {
-            pasteLayers()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "d" {
-            duplicateSelectedLayers()
-        } else if event.modifierFlags.contains(.command) && (event.charactersIgnoringModifiers == "=" || event.charactersIgnoringModifiers == "+") {
-            (window as? EditorPanel)?.zoomIn()
-        } else if event.modifierFlags.contains(.command) && (event.charactersIgnoringModifiers == "-" || event.charactersIgnoringModifiers == "_") {
-            (window as? EditorPanel)?.zoomOut()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "1" {
-            (window as? EditorPanel)?.scaleToFit()
-        } else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "0" {
-            (window as? EditorPanel)?.resetZoom()
-        } else if !event.modifierFlags.contains(.command) && !event.modifierFlags.contains(.control) {
-            let key = (event.charactersIgnoringModifiers ?? "").lowercased()
-            let isShift = event.modifierFlags.contains(.shift)
-            if isShift && key == "a" {
-                document.activeTool = .arrowText
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "v" {
-                document.activeTool = .select
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "a" {
-                document.activeTool = .arrow
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "l" {
-                document.activeTool = .line
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "r" {
-                document.activeTool = .rectangle
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "c" {
-                document.activeTool = .counter
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "p" {
-                document.activeTool = .pen
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "h" {
-                document.activeTool = .highlighter
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "s" {
-                document.activeTool = .spotlight
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "b" {
-                document.activeTool = .blur
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "o" {
-                document.activeTool = .ellipse
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "m" {
-                document.activeTool = .dimension
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "t" {
-                document.activeTool = .callout
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else if key == "x" {
-                document.activeTool = .text
-                (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-                needsDisplay = true
-            } else {
+        case 51: // Delete / Backspace
+            deleteSelectionForKey()
+        default:
+            if !handleShortcut(event) {
                 super.keyDown(with: event)
             }
-        } else {
-            super.keyDown(with: event)
         }
+    }
+
+    /// Escape, Tab, Return / Enter and the arrow keys; false when the key still needs handling
+    private func handleNavigationKey(_ event: NSEvent) -> Bool {
+        switch event.keyCode {
+        case 53: // Escape
+            handleEscapeKey()
+            return true
+        case 48: // Tab
+            return handleTabKey(event)
+        case 36, 76: // Return / keypad Enter
+            return commitCropSelection()
+        case 123, 124, 125, 126: // Arrow keys
+            return nudgeSelectedLayers(keyCode: event.keyCode, isShift: event.modifierFlags.contains(.shift), isRepeat: event.isARepeat)
+        default:
+            return false
+        }
+    }
+
+    /// Plain Tab copies the picked color
+    private func handleTabKey(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
+        copyPickedColor()
+        return true
+    }
+
+    /// Delete removes the selected spotlight hole (when there are several), else the selected layers
+    private func deleteSelectionForKey() {
+        if removeSelectedSpotlightHole() {
+            return
+        }
+        document.removeSelectedLayers()
+        clearHoverStateImmediately()
+    }
+
+    private func removeSelectedSpotlightHole() -> Bool {
+        guard let hole = selectedSpotlightHole() else { return false }
+        let (spotlight, idx) = hole
+        document.saveSnapshot()
+        spotlight.rects.remove(at: idx)
+        spotlight.selectedRectIndex = max(0, spotlight.rects.count - 1)
+        document.computeElasticBounds()
+        clearHoverStateImmediately()
+        needsDisplay = true
+        return true
+    }
+
+    /// The selected spotlight and its selected hole, when it has more than one hole
+    private func selectedSpotlightHole() -> (FilterLayer, Int)? {
+        guard let selected = document.getSelectedLayers().first as? FilterLayer, selected.filterMode == .spotlight,
+              selected.rects.count > 1, let idx = selected.selectedRectIndex else { return nil }
+        return idx < selected.rects.count ? (selected, idx) : nil
+    }
+
+    /// ⌘ shortcuts and single-key tool shortcuts; false when the key is not one
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags
+        let chars = event.charactersIgnoringModifiers ?? ""
+        if flags.contains(.command) {
+            return performCommandShortcut(chars: chars, isShift: flags.contains(.shift))
+        }
+        return !flags.contains(.control) && selectToolShortcut(key: chars.lowercased(), isShift: flags.contains(.shift))
+    }
+
+    private func performCommandShortcut(chars: String, isShift: Bool) -> Bool {
+        guard let command = Self.commandShortcut(chars: chars, isShift: isShift) else { return false }
+        Self.commandActions[command]?(self)
+        return true
+    }
+
+    private func selectToolShortcut(key: String, isShift: Bool) -> Bool {
+        guard let tool = Self.toolShortcut(key: key, isShift: isShift) else { return false }
+        document.activeTool = tool
+        (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
+        needsDisplay = true
+        return true
+    }
+
+    enum CanvasCommand {
+        case undo, redo, save, copy, cut, paste, duplicate, zoomIn, zoomOut, scaleToFit, resetZoom
+    }
+
+    private static let commandKeys: [String: CanvasCommand] = [
+        "c": .copy, "x": .cut, "v": .paste, "d": .duplicate,
+        "=": .zoomIn, "+": .zoomIn, "-": .zoomOut, "_": .zoomOut, "1": .scaleToFit, "0": .resetZoom
+    ]
+
+    private static let commandActions: [CanvasCommand: (EditorCanvasView) -> Void] = [
+        .undo: { $0.performUndo() },
+        .redo: { $0.performRedo() },
+        .save: { ($0.window as? EditorPanel)?.saveRequested() },
+        .copy: { $0.copySelectionOrComposition() },
+        .cut: { $0.cutSelectedLayers() },
+        .paste: { $0.pasteLayers() },
+        .duplicate: { $0.duplicateSelectedLayers() },
+        .zoomIn: { ($0.window as? EditorPanel)?.zoomIn() },
+        .zoomOut: { ($0.window as? EditorPanel)?.zoomOut() },
+        .scaleToFit: { ($0.window as? EditorPanel)?.scaleToFit() },
+        .resetZoom: { ($0.window as? EditorPanel)?.resetZoom() }
+    ]
+
+    /// The ⌘ shortcut for the typed characters (⌘Z / ⇧⌘Z and ⌘S ignore case)
+    static func commandShortcut(chars: String, isShift: Bool) -> CanvasCommand? {
+        switch chars.lowercased() {
+        case "z": return isShift ? .redo : .undo
+        case "s": return .save
+        default: return commandKeys[chars]
+        }
+    }
+
+    private static let toolKeys: [String: LayerType] = [
+        "v": .select, "a": .arrow, "l": .line, "r": .rectangle, "c": .counter, "p": .pen, "h": .highlighter,
+        "s": .spotlight, "b": .blur, "o": .ellipse, "m": .dimension, "t": .callout, "x": .text
+    ]
+
+    /// The tool a single key selects (⇧A: arrow + text); `key` is lowercased
+    static func toolShortcut(key: String, isShift: Bool) -> LayerType? {
+        if isShift && key == "a" {
+            return .arrowText
+        }
+        return toolKeys[key]
     }
 
     override public func keyUp(with event: NSEvent) {
@@ -2291,40 +2502,52 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         layer.isTextHidden = true
         document.selectedLayerIDs = [layer.id]
 
-        let editor = CalloutTextView()
-        editor.string = layer.text
-        editor.apply(textColor: layer.textColor, withShadow: layer is TextLayer)
-        editor.session = self
-        editor.delegate = self
+        let editor = makeCalloutEditor(for: layer)
         calloutEditor = editor
         addSubview(editor)
         positionCalloutEditor()
-        var caret = (editor.string as NSString).length
-        if let point = point {
-            // Caret at the clicked character: canvas point → view point → editor coordinates
-            let canvasOrigin = document.activeCanvasBounds.origin
-            let viewPoint = CGPoint(x: point.x - canvasOrigin.x, y: point.y - canvasOrigin.y)
-            caret = editor.characterIndexForInsertion(at: editor.convert(viewPoint, from: self))
-        }
-        editor.setSelectedRange(NSRange(location: caret, length: 0))
+        editor.setSelectedRange(NSRange(location: caretIndex(in: editor, at: point), length: 0))
 
         if isNew {
             resetZoomAndCenterIfNeeded(around: layer)
         }
 
-        // The caret must blink right away: make sure the panel is key so keystrokes reach the editor
-        if let window = window {
-            if window.isVisible && (!window.isKeyWindow || !NSApp.isActive) {
-                NSApp.activate(ignoringOtherApps: true)
-                window.makeKeyAndOrderFront(nil)
-            }
-            window.makeFirstResponder(editor)
-            window.invalidateCursorRects(for: self)
-        }
-        if let mousePoint = currentMouseCanvasPoint {
-            updateCursorForPoint(mousePoint)
-        }
+        focusCalloutEditor(editor)
+        refreshCursorAtPointer()
         needsDisplay = true
+    }
+
+    private func makeCalloutEditor(for layer: TextEditableLayer) -> CalloutTextView {
+        let editor = CalloutTextView()
+        editor.string = layer.text
+        editor.apply(textColor: layer.textColor, withShadow: layer is TextLayer)
+        editor.session = self
+        editor.delegate = self
+        return editor
+    }
+
+    /// Caret at the clicked character (canvas point → view point → editor coordinates); else at the end
+    private func caretIndex(in editor: CalloutTextView, at point: CGPoint?) -> Int {
+        guard let point = point else { return (editor.string as NSString).length }
+        let canvasOrigin = document.activeCanvasBounds.origin
+        let viewPoint = CGPoint(x: point.x - canvasOrigin.x, y: point.y - canvasOrigin.y)
+        return editor.characterIndexForInsertion(at: editor.convert(viewPoint, from: self))
+    }
+
+    /// The caret must blink right away: make sure the panel is key so keystrokes reach the editor
+    private func focusCalloutEditor(_ editor: CalloutTextView) {
+        guard let window = window else { return }
+        if Self.needsActivation(isVisible: window.isVisible, isKey: window.isKeyWindow, appIsActive: NSApp.isActive) {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
+        window.makeFirstResponder(editor)
+        window.invalidateCursorRects(for: self)
+    }
+
+    /// A visible window that is not key, or an inactive app, must be brought forward before typing
+    static func needsActivation(isVisible: Bool, isKey: @autoclosure () -> Bool, appIsActive: @autoclosure () -> Bool) -> Bool {
+        isVisible && (!isKey() || !appIsActive())
     }
 
     /// When adding a callout or text and zoom is < 100%, resets zoom to 100%
@@ -2393,6 +2616,20 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
         calloutSession = nil
         calloutEditor = nil
 
+        let removed = commitCalloutText(of: session)
+        callout.isTextHidden = false
+        detachCalloutEditor(editor)
+        selectAfterCalloutSession(callout, removed: removed, switchToSelect: switchToSelect)
+        document.computeElasticBounds()
+        (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
+        window?.invalidateCursorRects(for: self)
+        refreshCursorAtPointer()
+        needsDisplay = true
+    }
+
+    /// Empty text removes the layer; a change becomes one undo step. True when the layer was removed
+    private func commitCalloutText(of session: CalloutEditSession) -> Bool {
+        let callout = session.layer
         let removed = callout.text.isEmpty
         if removed {
             document.layers.removeAll { $0.id == callout.id }
@@ -2401,30 +2638,33 @@ public final class EditorCanvasView: NSView, NSDraggingSource {
             document.pushSnapshot(session.preSession)
             document.isModified = true
         }
-        callout.isTextHidden = false
+        return removed
+    }
 
-        if let editor = editor {
-            let hadFocus = window?.firstResponder === editor
-            editor.session = nil
-            editor.delegate = nil
-            editor.removeFromSuperview()
-            if hadFocus {
-                window?.makeFirstResponder(self)
-            }
+    private func detachCalloutEditor(_ editor: CalloutTextView?) {
+        guard let editor = editor else { return }
+        let hadFocus = window?.firstResponder === editor
+        editor.session = nil
+        editor.delegate = nil
+        editor.removeFromSuperview()
+        if hadFocus {
+            window?.makeFirstResponder(self)
         }
+    }
 
+    /// The finished layer stays selected with the Select tool; a tool change or removal leaves nothing selected
+    private func selectAfterCalloutSession(_ callout: TextEditableLayer, removed: Bool, switchToSelect: Bool) {
         // Set the tool first: its didSet clears the selection
         if switchToSelect && document.activeTool != .select {
             document.activeTool = .select
         }
         document.selectedLayerIDs = removed || document.activeTool != .select ? [] : [callout.id]
-        document.computeElasticBounds()
-        (window as? EditorPanel)?.toolbarView.updateSelectedToolVisuals()
-        window?.invalidateCursorRects(for: self)
+    }
+
+    private func refreshCursorAtPointer() {
         if let mousePoint = currentMouseCanvasPoint {
             updateCursorForPoint(mousePoint)
         }
-        needsDisplay = true
     }
 
     /// ⌘Z while editing: finishes the session and takes it back as a whole. An unchanged session
