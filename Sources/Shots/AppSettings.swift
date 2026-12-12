@@ -16,6 +16,11 @@ public enum PostCaptureAction: String, CaseIterable, Identifiable {
         case .both: return "Save & Copy to Clipboard"
         }
     }
+
+    /// The action shown for the clipboard flag (screenshots are always saved to disk).
+    public static func matching(copyToClipboard: Bool) -> PostCaptureAction {
+        copyToClipboard ? .both : .saveToDisk
+    }
 }
 
 public enum ScrollingCaptureSpeed: String, CaseIterable, Identifiable {
@@ -191,6 +196,46 @@ public final class AppSettings: ObservableObject {
             return fallback
         }
         return value
+    }
+
+    /// Stored key code, or `fallback` when the key was never written.
+    static func keyCodeSetting(_ defaults: UserDefaults, key: String, fallback: UInt16) -> UInt16 {
+        guard defaults.object(forKey: key) != nil else { return fallback }
+        return storedKeyCode(defaults, key: key, fallback: fallback)
+    }
+
+    /// Stored Carbon modifiers, or `fallback` when the key was never written.
+    static func modifiersSetting(_ defaults: UserDefaults, key: String, fallback: UInt32) -> UInt32 {
+        guard defaults.object(forKey: key) != nil else { return fallback }
+        return storedModifiers(defaults, key: key, fallback: fallback)
+    }
+
+    static func storedBool(_ defaults: UserDefaults, key: String, fallback: Bool) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? fallback
+    }
+
+    static func storedInt(_ defaults: UserDefaults, key: String, fallback: Int) -> Int {
+        defaults.object(forKey: key) as? Int ?? fallback
+    }
+
+    /// Decodes a string-backed enum, falling back when the value is missing or unknown.
+    static func storedEnum<T: RawRepresentable>(_ defaults: UserDefaults, key: String, fallback: T) -> T where T.RawValue == String {
+        defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? fallback
+    }
+
+    /// Stored JPEG quality clamped to 1...100, or 80 when never written.
+    static func storedJPGQuality(_ defaults: UserDefaults) -> Int {
+        guard defaults.object(forKey: Keys.jpgQuality) != nil else { return 80 }
+        return max(1, min(100, defaults.integer(forKey: Keys.jpgQuality)))
+    }
+
+    /// Configured save folder, or the system/default location when unset or empty.
+    static func storedSaveDirectoryPath(_ defaults: UserDefaults) -> String {
+        let resolvedDefaultFolder = AppSettings.defaultSaveLocation()
+        guard let configuredPath = defaults.string(forKey: Keys.saveDirectoryPath), !configuredPath.isEmpty else {
+            return resolvedDefaultFolder
+        }
+        return configuredPath
     }
 
     // MARK: - Hotkey Configurations
@@ -387,7 +432,7 @@ public final class AppSettings: ObservableObject {
 
     private func syncPostCaptureActionFromFlags() {
         guard !isSyncingActionFlags else { return }
-        let newAction: PostCaptureAction = copyToClipboard ? .both : .saveToDisk
+        let newAction = PostCaptureAction.matching(copyToClipboard: copyToClipboard)
         if postCaptureAction != newAction {
             isSyncingActionFlags = true
             postCaptureAction = newAction
@@ -473,130 +518,38 @@ public final class AppSettings: ObservableObject {
         // Scrolling: Cmd + Shift + 5 (kVK_ANSI_5)
         let defaultModifiers = UInt32(cmdKey | shiftKey)
 
-        self.globalHotkeysEnabled = defaults.object(forKey: Keys.globalHotkeysEnabled) as? Bool ?? true
+        self.globalHotkeysEnabled = AppSettings.storedBool(defaults, key: Keys.globalHotkeysEnabled, fallback: true)
 
-        if defaults.object(forKey: Keys.hotkeyKeyCode) != nil {
-            self.hotkeyKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.hotkeyKeyCode, fallback: UInt16(kVK_ANSI_4))
-        } else {
-            self.hotkeyKeyCode = UInt16(kVK_ANSI_4)
-        }
+        self.hotkeyKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.hotkeyKeyCode, fallback: UInt16(kVK_ANSI_4))
+        self.hotkeyModifiers = AppSettings.modifiersSetting(defaults, key: Keys.hotkeyModifiers, fallback: defaultModifiers)
+        self.fullscreenShortcutKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.fullscreenShortcutKeyCode, fallback: UInt16(kVK_ANSI_2))
+        self.fullscreenShortcutModifiers = AppSettings.modifiersSetting(defaults, key: Keys.fullscreenShortcutModifiers, fallback: defaultModifiers)
+        self.repeatShortcutKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.repeatShortcutKeyCode, fallback: UInt16(kVK_ANSI_3))
+        self.repeatShortcutModifiers = AppSettings.modifiersSetting(defaults, key: Keys.repeatShortcutModifiers, fallback: defaultModifiers)
+        self.ocrShortcutKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.ocrShortcutKeyCode, fallback: UInt16(kVK_ANSI_R))
+        self.ocrShortcutModifiers = AppSettings.modifiersSetting(defaults, key: Keys.ocrShortcutModifiers, fallback: defaultModifiers)
+        self.scrollingShortcutKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.scrollingShortcutKeyCode, fallback: UInt16(kVK_ANSI_5))
+        self.scrollingShortcutModifiers = AppSettings.modifiersSetting(defaults, key: Keys.scrollingShortcutModifiers, fallback: defaultModifiers)
+        self.rulerShortcutKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.rulerShortcutKeyCode, fallback: UInt16(kVK_ANSI_M))
+        self.rulerShortcutModifiers = AppSettings.modifiersSetting(defaults, key: Keys.rulerShortcutModifiers, fallback: defaultModifiers)
+        self.colorPickerShortcutKeyCode = AppSettings.keyCodeSetting(defaults, key: Keys.colorPickerShortcutKeyCode, fallback: UInt16(kVK_ANSI_C))
+        self.colorPickerShortcutModifiers = AppSettings.modifiersSetting(defaults, key: Keys.colorPickerShortcutModifiers, fallback: defaultModifiers)
 
-        if defaults.object(forKey: Keys.hotkeyModifiers) != nil {
-            self.hotkeyModifiers = AppSettings.storedModifiers(defaults, key: Keys.hotkeyModifiers, fallback: defaultModifiers)
-        } else {
-            self.hotkeyModifiers = defaultModifiers
-        }
-
-        if defaults.object(forKey: Keys.fullscreenShortcutKeyCode) != nil {
-            self.fullscreenShortcutKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.fullscreenShortcutKeyCode, fallback: UInt16(kVK_ANSI_2))
-        } else {
-            self.fullscreenShortcutKeyCode = UInt16(kVK_ANSI_2)
-        }
-
-        if defaults.object(forKey: Keys.fullscreenShortcutModifiers) != nil {
-            self.fullscreenShortcutModifiers = AppSettings.storedModifiers(defaults, key: Keys.fullscreenShortcutModifiers, fallback: defaultModifiers)
-        } else {
-            self.fullscreenShortcutModifiers = defaultModifiers
-        }
-
-        if defaults.object(forKey: Keys.repeatShortcutKeyCode) != nil {
-            self.repeatShortcutKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.repeatShortcutKeyCode, fallback: UInt16(kVK_ANSI_3))
-        } else {
-            self.repeatShortcutKeyCode = UInt16(kVK_ANSI_3)
-        }
-
-        if defaults.object(forKey: Keys.repeatShortcutModifiers) != nil {
-            self.repeatShortcutModifiers = AppSettings.storedModifiers(defaults, key: Keys.repeatShortcutModifiers, fallback: defaultModifiers)
-        } else {
-            self.repeatShortcutModifiers = defaultModifiers
-        }
-
-        if defaults.object(forKey: Keys.ocrShortcutKeyCode) != nil {
-            self.ocrShortcutKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.ocrShortcutKeyCode, fallback: UInt16(kVK_ANSI_R))
-        } else {
-            self.ocrShortcutKeyCode = UInt16(kVK_ANSI_R)
-        }
-
-        if defaults.object(forKey: Keys.ocrShortcutModifiers) != nil {
-            self.ocrShortcutModifiers = AppSettings.storedModifiers(defaults, key: Keys.ocrShortcutModifiers, fallback: defaultModifiers)
-        } else {
-            self.ocrShortcutModifiers = defaultModifiers
-        }
-
-        if defaults.object(forKey: Keys.scrollingShortcutKeyCode) != nil {
-            self.scrollingShortcutKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.scrollingShortcutKeyCode, fallback: UInt16(kVK_ANSI_5))
-        } else {
-            self.scrollingShortcutKeyCode = UInt16(kVK_ANSI_5)
-        }
-
-        if defaults.object(forKey: Keys.scrollingShortcutModifiers) != nil {
-            self.scrollingShortcutModifiers = AppSettings.storedModifiers(defaults, key: Keys.scrollingShortcutModifiers, fallback: defaultModifiers)
-        } else {
-            self.scrollingShortcutModifiers = defaultModifiers
-        }
-
-        if defaults.object(forKey: Keys.rulerShortcutKeyCode) != nil {
-            self.rulerShortcutKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.rulerShortcutKeyCode, fallback: UInt16(kVK_ANSI_M))
-        } else {
-            self.rulerShortcutKeyCode = UInt16(kVK_ANSI_M)
-        }
-
-        if defaults.object(forKey: Keys.rulerShortcutModifiers) != nil {
-            self.rulerShortcutModifiers = AppSettings.storedModifiers(defaults, key: Keys.rulerShortcutModifiers, fallback: defaultModifiers)
-        } else {
-            self.rulerShortcutModifiers = defaultModifiers
-        }
-
-        if defaults.object(forKey: Keys.colorPickerShortcutKeyCode) != nil {
-            self.colorPickerShortcutKeyCode = AppSettings.storedKeyCode(defaults, key: Keys.colorPickerShortcutKeyCode, fallback: UInt16(kVK_ANSI_C))
-        } else {
-            self.colorPickerShortcutKeyCode = UInt16(kVK_ANSI_C)
-        }
-
-        if defaults.object(forKey: Keys.colorPickerShortcutModifiers) != nil {
-            self.colorPickerShortcutModifiers = AppSettings.storedModifiers(defaults, key: Keys.colorPickerShortcutModifiers, fallback: defaultModifiers)
-        } else {
-            self.colorPickerShortcutModifiers = defaultModifiers
-        }
-
-        let resolvedDefaultFolder = AppSettings.defaultSaveLocation()
-        let configuredPath = defaults.string(forKey: Keys.saveDirectoryPath)
-        let finalPath = (configuredPath != nil && !configuredPath!.isEmpty) ? configuredPath! : resolvedDefaultFolder
-        self.saveDirectoryPath = finalPath
+        self.saveDirectoryPath = AppSettings.storedSaveDirectoryPath(defaults)
 
         // Screenshots always save to disk
         self.saveToDisk = true
-        let copiedClip = defaults.object(forKey: Keys.copyToClipboard) as? Bool ?? true
+        let copiedClip = AppSettings.storedBool(defaults, key: Keys.copyToClipboard, fallback: true)
         self.copyToClipboard = copiedClip
-        self.postCaptureAction = copiedClip ? .both : .saveToDisk
+        self.postCaptureAction = PostCaptureAction.matching(copyToClipboard: copiedClip)
 
-        self.includeCursor = defaults.object(forKey: Keys.includeCursor) as? Bool ?? false
-        self.captureDelaySeconds = defaults.object(forKey: Keys.captureDelaySeconds) as? Int ?? 0
-
-        if let formatRaw = defaults.string(forKey: Keys.imageFormat),
-           let format = ImageFormat(rawValue: formatRaw) {
-            self.imageFormat = format
-        } else {
-            self.imageFormat = .png
-        }
-
-        if defaults.object(forKey: Keys.jpgQuality) != nil {
-            self.jpgQuality = max(1, min(100, defaults.integer(forKey: Keys.jpgQuality)))
-        } else {
-            self.jpgQuality = 80
-        }
-
-        self.launchAtLogin = defaults.object(forKey: Keys.launchAtLogin) as? Bool ?? false
-
-        if let speedRaw = defaults.string(forKey: Keys.scrollingCaptureSpeed),
-           let speed = ScrollingCaptureSpeed(rawValue: speedRaw) {
-            self.scrollingCaptureSpeed = speed
-        } else {
-            self.scrollingCaptureSpeed = .normal
-        }
-
-        self.fullDisplayClickModifier = defaults.string(forKey: Keys.fullDisplayClickModifier)
-            .flatMap(FullDisplayClickModifier.init(rawValue:)) ?? .option
+        self.includeCursor = AppSettings.storedBool(defaults, key: Keys.includeCursor, fallback: false)
+        self.captureDelaySeconds = AppSettings.storedInt(defaults, key: Keys.captureDelaySeconds, fallback: 0)
+        self.imageFormat = AppSettings.storedEnum(defaults, key: Keys.imageFormat, fallback: ImageFormat.png)
+        self.jpgQuality = AppSettings.storedJPGQuality(defaults)
+        self.launchAtLogin = AppSettings.storedBool(defaults, key: Keys.launchAtLogin, fallback: false)
+        self.scrollingCaptureSpeed = AppSettings.storedEnum(defaults, key: Keys.scrollingCaptureSpeed, fallback: ScrollingCaptureSpeed.normal)
+        self.fullDisplayClickModifier = AppSettings.storedEnum(defaults, key: Keys.fullDisplayClickModifier, fallback: FullDisplayClickModifier.option)
 
         // didSet does not run during init: seed the thread-safe mirror explicitly
         _snapshot = CaptureSettingsSnapshot(
@@ -616,20 +569,17 @@ public final class AppSettings: ObservableObject {
     /// Resolves default save location: queries system screencapture preferences if available, otherwise ~/Pictures/shots.
     public static func defaultSaveLocation() -> String {
         // 1. Try reading system preferences from com.apple.screencapture
-        if let systemLoc = CFPreferencesCopyAppValue("location" as CFString, "com.apple.screencapture" as CFString) as? String,
-           !systemLoc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let expanded = (systemLoc as NSString).expandingTildeInPath
-            return expanded
-        }
-        if let screencaptureDefaults = UserDefaults(suiteName: "com.apple.screencapture"),
-           let systemLoc = screencaptureDefaults.string(forKey: "location"),
-           !systemLoc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let expanded = (systemLoc as NSString).expandingTildeInPath
-            return expanded
-        }
-
+        let systemLoc = CFPreferencesCopyAppValue("location" as CFString, "com.apple.screencapture" as CFString) as? String
         // 2. Otherwise default to ~/Pictures/shots
-        return picturesShotsPath()
+        return expandedNonBlankPath(systemLoc)
+            ?? expandedNonBlankPath(UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location"))
+            ?? picturesShotsPath()
+    }
+
+    /// Tilde-expanded path, or nil for a missing or whitespace-only value.
+    static func expandedNonBlankPath(_ path: String?) -> String? {
+        guard let path = path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return (path as NSString).expandingTildeInPath
     }
 
     static func picturesShotsPath() -> String {
@@ -673,38 +623,51 @@ public final class AppSettings: ObservableObject {
 
     /// Thread-safe: read from background queues by the save pipeline and history scanner.
     public var resolvedSaveDirectoryURL: URL {
-        threadSafeLock.lock()
-        if let cached = _cachedSaveDirectoryURL {
-            threadSafeLock.unlock()
+        if let cached = cachedSaveDirectoryURL() {
             return cached
         }
-        let rawPath = _snapshot.saveDirectoryPath
-        threadSafeLock.unlock()
-
+        let rawPath = captureSnapshot.saveDirectoryPath
         let path = (rawPath as NSString).expandingTildeInPath
-        let url = URL(fileURLWithPath: path, isDirectory: true)
-        var isDirectory: ObjCBool = false
-        if !FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) || !isDirectory.boolValue {
-            do {
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-            } catch {
-                // The configured (or inherited com.apple.screencapture) folder is unusable, e.g. on an unmounted
-                // volume: save to ~/Pictures/shots rather than failing every capture. Not cached, so the
-                // configured folder is used again once it is reachable.
-                let fallback = URL(fileURLWithPath: Self.picturesShotsPath(), isDirectory: true)
-                NSLog("Shots: save folder %@ unusable (%@); using %@", url.path, error.localizedDescription, fallback.path)
-                try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true, attributes: nil)
-                return fallback
-            }
+        let resolved = Self.usableDirectory(URL(fileURLWithPath: path, isDirectory: true))
+        if !resolved.isFallback {
+            cacheSaveDirectoryURL(resolved.url, forPath: rawPath)
         }
+        return resolved.url
+    }
 
+    private func cachedSaveDirectoryURL() -> URL? {
         threadSafeLock.lock()
-        // Only cache if the folder was not changed while we were resolving it
+        defer { threadSafeLock.unlock() }
+        return _cachedSaveDirectoryURL
+    }
+
+    /// Caches the resolved folder, but only if the folder was not changed while it was being resolved
+    private func cacheSaveDirectoryURL(_ url: URL, forPath rawPath: String) {
+        threadSafeLock.lock()
         if _snapshot.saveDirectoryPath == rawPath {
             _cachedSaveDirectoryURL = url
         }
         threadSafeLock.unlock()
-        return url
+    }
+
+    /// Ensures `url` exists as a directory, creating it if needed. When it cannot be created (e.g. the
+    /// configured or inherited com.apple.screencapture folder is on an unmounted volume) the fallback folder
+    /// (~/Pictures/shots) is created and returned instead of failing every capture. The fallback is flagged
+    /// so it is not cached, and the configured folder is used again once it is reachable.
+    static func usableDirectory(_ url: URL, fallbackPath: @autoclosure () -> String = picturesShotsPath()) -> (url: URL, isFallback: Bool) {
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue {
+            return (url, false)
+        }
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+            return (url, false)
+        } catch {
+            let fallback = URL(fileURLWithPath: fallbackPath(), isDirectory: true)
+            NSLog("Shots: save folder %@ unusable (%@); using %@", url.path, error.localizedDescription, fallback.path)
+            try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true, attributes: nil)
+            return (fallback, true)
+        }
     }
 
     public func checkForShortcutConflicts() {
@@ -787,5 +750,77 @@ public final class AppSettings: ObservableObject {
 
     public func resetHotkeyToDefault() {
         resetHotkeysToDefault()
+    }
+}
+
+// MARK: - Hotkey Slots
+
+/// One configurable global shortcut: its Carbon hotkey ID, name, settings storage and default key.
+public struct HotkeySlot {
+    public let id: UInt32
+    public let name: String
+    public let keyCode: ReferenceWritableKeyPath<AppSettings, UInt16>
+    public let modifiers: ReferenceWritableKeyPath<AppSettings, UInt32>
+    public let defaultKeyCode: UInt16
+}
+
+extension AppSettings {
+    public static let defaultHotkeyModifiers = UInt32(cmdKey | shiftKey)
+
+    /// Every global shortcut, in Preferences order; `id` is the Carbon hotkey ID HotKeyManager registers.
+    public static let hotkeySlots: [HotkeySlot] = [
+        HotkeySlot(id: 1, name: "Area", keyCode: \.hotkeyKeyCode, modifiers: \.hotkeyModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_4)),
+        HotkeySlot(id: 2, name: "Fullscreen", keyCode: \.fullscreenShortcutKeyCode, modifiers: \.fullscreenShortcutModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_2)),
+        HotkeySlot(id: 3, name: "Repeat", keyCode: \.repeatShortcutKeyCode, modifiers: \.repeatShortcutModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_3)),
+        HotkeySlot(id: 4, name: "OCR", keyCode: \.ocrShortcutKeyCode, modifiers: \.ocrShortcutModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_R)),
+        HotkeySlot(id: 5, name: "Scrolling", keyCode: \.scrollingShortcutKeyCode, modifiers: \.scrollingShortcutModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_5)),
+        HotkeySlot(id: 6, name: "Ruler", keyCode: \.rulerShortcutKeyCode, modifiers: \.rulerShortcutModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_M)),
+        HotkeySlot(id: 7, name: "Color Picker", keyCode: \.colorPickerShortcutKeyCode, modifiers: \.colorPickerShortcutModifiers,
+                   defaultKeyCode: UInt16(kVK_ANSI_C))
+    ]
+
+    public func isShortcutAssigned(_ slot: HotkeySlot) -> Bool {
+        KeyCodes.isShortcutAssigned(keyCode: self[keyPath: slot.keyCode], carbonMods: self[keyPath: slot.modifiers])
+    }
+
+    public func isDefaultShortcut(_ slot: HotkeySlot) -> Bool {
+        self[keyPath: slot.keyCode] == slot.defaultKeyCode && self[keyPath: slot.modifiers] == AppSettings.defaultHotkeyModifiers
+    }
+
+    public func shortcutDisplayString(_ slot: HotkeySlot) -> String {
+        KeyCodes.shortcutString(keyCode: self[keyPath: slot.keyCode], carbonMods: self[keyPath: slot.modifiers])
+    }
+
+    /// Sets key and modifiers as one change: one re-registration, never a half-updated combo
+    public func setShortcut(_ slot: HotkeySlot, keyCode: UInt16, modifiers: UInt32) {
+        performHotkeyBatchUpdate {
+            self[keyPath: slot.keyCode] = keyCode
+            self[keyPath: slot.modifiers] = modifiers
+        }
+    }
+
+    public func clearShortcut(_ slot: HotkeySlot) {
+        setShortcut(slot, keyCode: KeyCodes.noKey, modifiers: 0)
+    }
+
+    public func resetShortcut(_ slot: HotkeySlot) {
+        setShortcut(slot, keyCode: slot.defaultKeyCode, modifiers: AppSettings.defaultHotkeyModifiers)
+    }
+
+    /// The conflict message to show in Preferences, or nil when there is no conflict
+    public var visibleHotkeyErrorMessage: String? {
+        isHotkeyConflict ? hotkeyErrorMessage : nil
+    }
+
+    /// Stores the outcome of registering the hotkeys with the system
+    public func recordHotkeyRegistration(succeeded: Bool) {
+        isHotkeyConflict = !succeeded
+        hotkeyErrorMessage = succeeded ? nil : "One or more shortcuts are unavailable (used by macOS or another app)."
     }
 }
