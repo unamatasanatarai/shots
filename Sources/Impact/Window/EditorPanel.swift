@@ -168,57 +168,77 @@ public final class EditorPanel: NSPanel {
     }
 
     override public func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
-            canvasView.handleEscapeKey()
-            return
-        }
-        if (event.keyCode == 36 || event.keyCode == 76), canvasView.commitCropSelection() { // Return / keypad Enter
-            return
-        }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "o" {
-            ImpactAppCoordinator.shared.openImageFileDialog()
-            return
-        }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "1" {
-            scaleToFit()
-            return
-        }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "0" {
-            resetZoom()
-            return
-        }
-        if event.modifierFlags.contains(.command) && (event.charactersIgnoringModifiers == "=" || event.charactersIgnoringModifiers == "+") {
-            zoomIn()
-            return
-        }
-        if event.modifierFlags.contains(.command) && (event.charactersIgnoringModifiers == "-" || event.charactersIgnoringModifiers == "_") {
-            zoomOut()
-            return
-        }
-        if event.modifierFlags.contains(.command), let key = event.charactersIgnoringModifiers, ["c", "x", "v", "d"].contains(key) {
-            // Copy / cut / paste / duplicate reach the canvas even when it is not first responder
-            canvasView.keyDown(with: event)
-            return
-        }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "s" {
-            saveRequested()
-            return
-        }
-        if event.keyCode == 123 || event.keyCode == 124 || event.keyCode == 125 || event.keyCode == 126 { // Arrow keys
-            let isShift = event.modifierFlags.contains(.shift)
-            if canvasView.nudgeSelectedLayers(keyCode: event.keyCode, isShift: isShift, isRepeat: event.isARepeat) {
-                return
-            }
-        }
-        // Keys that reach the window without passing the canvas (it isn't first responder, e.g. after
-        // clicking the toolbar) go to the canvas: tools, undo, delete. Ones the canvas passed up stop here.
-        if firstResponder !== canvasView, !(firstResponder is NSText), !isForwardingKeyToCanvas {
-            isForwardingKeyToCanvas = true
-            canvasView.keyDown(with: event)
-            isForwardingKeyToCanvas = false
+        if handleEditingKey(event) || handleCommandShortcut(event) || nudgeIfArrowKey(event) || forwardKeyToCanvasIfNeeded(event) {
             return
         }
         super.keyDown(with: event)
+    }
+
+    /// Opens the image file dialog (Cmd+O). Tests replace it: the real dialog runs modally.
+    var openImageDialog: () -> Void = { ImpactAppCoordinator.shared.openImageFileDialog() }
+
+    static func isReturnKey(_ keyCode: UInt16) -> Bool {
+        keyCode == 36 || keyCode == 76 // Return / keypad Enter
+    }
+
+    static func isArrowKey(_ keyCode: UInt16) -> Bool {
+        (123...126).contains(keyCode)
+    }
+
+    /// Escape, and Return / Enter while a crop selection is waiting to be committed
+    private func handleEditingKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == 53 { // Escape
+            canvasView.handleEscapeKey()
+            return true
+        }
+        return Self.isReturnKey(event.keyCode) && canvasView.commitCropSelection()
+    }
+
+    /// Cmd shortcuts by the characters typed (ignoring modifiers)
+    private static let commandKeyActions: [String: (EditorPanel, NSEvent) -> Void] = {
+        let open: (EditorPanel, NSEvent) -> Void = { panel, _ in panel.openImageDialog() }
+        let save: (EditorPanel, NSEvent) -> Void = { panel, _ in panel.saveRequested() }
+        let zoomIn: (EditorPanel, NSEvent) -> Void = { panel, _ in panel.zoomIn() }
+        let zoomOut: (EditorPanel, NSEvent) -> Void = { panel, _ in panel.zoomOut() }
+        // Copy / cut / paste / duplicate reach the canvas even when it is not first responder
+        let toCanvas: (EditorPanel, NSEvent) -> Void = { panel, event in panel.canvasView.keyDown(with: event) }
+        return [
+            "o": open, "O": open,
+            "1": { panel, _ in panel.scaleToFit() },
+            "0": { panel, _ in panel.resetZoom() },
+            "=": zoomIn, "+": zoomIn,
+            "-": zoomOut, "_": zoomOut,
+            "c": toCanvas, "x": toCanvas, "v": toCanvas, "d": toCanvas,
+            "s": save, "S": save
+        ]
+    }()
+
+    static func commandKeyAction(modifiers: NSEvent.ModifierFlags, characters: String?) -> ((EditorPanel, NSEvent) -> Void)? {
+        guard modifiers.contains(.command), let key = characters else { return nil }
+        return commandKeyActions[key]
+    }
+
+    private func handleCommandShortcut(_ event: NSEvent) -> Bool {
+        guard let action = Self.commandKeyAction(modifiers: event.modifierFlags, characters: event.charactersIgnoringModifiers) else {
+            return false
+        }
+        action(self, event)
+        return true
+    }
+
+    private func nudgeIfArrowKey(_ event: NSEvent) -> Bool {
+        Self.isArrowKey(event.keyCode)
+            && canvasView.nudgeSelectedLayers(keyCode: event.keyCode, isShift: event.modifierFlags.contains(.shift), isRepeat: event.isARepeat)
+    }
+
+    /// Keys that reach the window without passing the canvas (it isn't first responder, e.g. after
+    /// clicking the toolbar) go to the canvas: tools, undo, delete. Ones the canvas passed up stop here.
+    private func forwardKeyToCanvasIfNeeded(_ event: NSEvent) -> Bool {
+        guard firstResponder !== canvasView, !(firstResponder is NSText), !isForwardingKeyToCanvas else { return false }
+        isForwardingKeyToCanvas = true
+        canvasView.keyDown(with: event)
+        isForwardingKeyToCanvas = false
+        return true
     }
 
     private var isForwardingKeyToCanvas = false
@@ -290,55 +310,78 @@ public final class EditorPanel: NSPanel {
     /// Computes the next available numbered filename without overwriting existing files
     /// e.g. "arero.jpg" -> "arero-2.jpg", "arero-2.jpg" -> "arero-3.jpg"
     public func nextAvailableFileURL() -> URL {
-        let baseDir: URL
-        let baseName: String
-        let ext: String
+        let parts = sourceFileURL.map(Self.saveNameParts(source:))
+            ?? Self.saveNameParts(title: title, directory: Self.untitledSaveDirectory)
+        return Self.firstFreeNumberedURL(in: parts.directory, baseName: parts.baseName, ext: parts.ext)
+    }
 
-        if let source = sourceFileURL {
-            baseDir = source.deletingLastPathComponent()
-            let fullFilename = source.deletingPathExtension().lastPathComponent
-            // Only formats the encoder writes keep their extension: a .heic/.webp source gets PNG bytes,
-            // so it must get a .png name too
-            let sourceExt = source.pathExtension
-            ext = Self.writableExtensions.contains(sourceExt.lowercased()) ? sourceExt : "png"
+    /// Folder, base name and extension of the numbered copy of `source`, saved next to it
+    static func saveNameParts(source: URL) -> (directory: URL, baseName: String, ext: String) {
+        // Only formats the encoder writes keep their extension: a .heic/.webp source gets PNG bytes,
+        // so it must get a .png name too
+        (source.deletingLastPathComponent(),
+         strippingNumberSuffix(source.deletingPathExtension().lastPathComponent),
+         savedExtension(source.pathExtension))
+    }
 
-            // Check if fullFilename already ends with "-<digits>"
-            if let regex = EditorPanel.numberedSuffixRegex,
-               let match = regex.firstMatch(in: fullFilename, range: NSRange(fullFilename.startIndex..., in: fullFilename)) {
-                let nameRange = Range(match.range(at: 1), in: fullFilename)!
-                baseName = String(fullFilename[nameRange])
-            } else {
-                baseName = fullFilename
-            }
-        } else {
-            baseDir = EditorPanel.fallbackSaveDirectory
-                ?? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory())
-            // The window title is the app's version string unless an image name was given: never a file name
-            let isAppTitle = title == "Impact" || title == "Shots Editor" || title.hasPrefix("Impact v")
-            let titleURL = URL(fileURLWithPath: isAppTitle ? "" : title)
-            let fullFilename = isAppTitle ? "" : titleURL.deletingPathExtension().lastPathComponent
-            let titleExt = titleURL.pathExtension.lowercased()
-            ext = Self.writableExtensions.contains(titleExt) ? titleExt : "png"
-            if !fullFilename.isEmpty {
-                if let regex = EditorPanel.numberedSuffixRegex,
-                   let match = regex.firstMatch(in: fullFilename, range: NSRange(fullFilename.startIndex..., in: fullFilename)) {
-                    let nameRange = Range(match.range(at: 1), in: fullFilename)!
-                    baseName = String(fullFilename[nameRange])
-                } else {
-                    baseName = fullFilename
-                }
-            } else {
-                baseName = "Annotation"
-            }
+    /// Folder, base name and extension of an untitled image (no source file), named after the window title
+    static func saveNameParts(title: String, directory: URL) -> (directory: URL, baseName: String, ext: String) {
+        // The window title is the app's version string unless an image name was given: never a file name
+        let isApp = isAppTitle(title)
+        let titleURL = URL(fileURLWithPath: isApp ? "" : title)
+        let fullFilename = isApp ? "" : titleURL.deletingPathExtension().lastPathComponent
+        let baseName = fullFilename.isEmpty ? "Annotation" : strippingNumberSuffix(fullFilename)
+        return (directory, baseName, savedExtension(titleURL.pathExtension.lowercased()))
+    }
+
+    static func isAppTitle(_ title: String) -> Bool {
+        title == "Impact" || title == "Shots Editor" || title.hasPrefix("Impact v")
+    }
+
+    /// `ext` when the encoder writes that format, else "png"
+    static func savedExtension(_ ext: String) -> String {
+        writableExtensions.contains(ext.lowercased()) ? ext : "png"
+    }
+
+    /// "arero-2" -> "arero"; names without a "-<digits>" suffix are returned unchanged
+    static func strippingNumberSuffix(_ name: String) -> String {
+        guard let regex = numberedSuffixRegex,
+              let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+              let nameRange = Range(match.range(at: 1), in: name) else {
+            return name
         }
+        return String(name[nameRange])
+    }
 
+    /// Where untitled images go: the test override, else ~/Pictures, else the home folder
+    static var untitledSaveDirectory: URL {
+        fallbackSaveDirectory
+            ?? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory())
+    }
+
+    /// "<baseName>-2.<ext>", or the first higher number no file has yet
+    static func firstFreeNumberedURL(in directory: URL, baseName: String, ext: String) -> URL {
         var counter = 2
-        var candidateURL = baseDir.appendingPathComponent("\(baseName)-\(counter).\(ext)")
+        var candidateURL = directory.appendingPathComponent("\(baseName)-\(counter).\(ext)")
         while FileManager.default.fileExists(atPath: candidateURL.path) {
             counter += 1
-            candidateURL = baseDir.appendingPathComponent("\(baseName)-\(counter).\(ext)")
+            candidateURL = directory.appendingPathComponent("\(baseName)-\(counter).\(ext)")
         }
         return candidateURL
+    }
+
+    private static let bitmapFileTypes: [String: NSBitmapImageRep.FileType] = [
+        "jpg": .jpeg, "jpeg": .jpeg, "png": .png, "tiff": .tiff, "tif": .tiff, "gif": .gif, "bmp": .bmp
+    ]
+
+    /// The encoder format for a (lowercased) file extension; PNG for anything else
+    static func bitmapFileType(forExtension ext: String) -> NSBitmapImageRep.FileType {
+        bitmapFileTypes[ext] ?? .png
+    }
+
+    /// Folder a save goes to when the target folder cannot be written. Tests point it at a temp folder.
+    static var saveFailureFallbackDirectory: () -> URL? = {
+        FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
     }
 
     /// Saves the current composition directly without showing a Save As dialog
@@ -346,55 +389,53 @@ public final class EditorPanel: NSPanel {
     public func saveToNextNumberedFile() -> URL? {
         lastSaveUsedFallbackFolder = false
         let targetURL = nextAvailableFileURL()
-        let ext = targetURL.pathExtension.lowercased()
-        let format: NSBitmapImageRep.FileType
-        switch ext {
-        case "jpg", "jpeg":
-            format = .jpeg
-        case "png":
-            format = .png
-        case "tiff", "tif":
-            format = .tiff
-        case "gif":
-            format = .gif
-        case "bmp":
-            format = .bmp
-        default:
-            format = .png
-        }
+        let format = Self.bitmapFileType(forExtension: targetURL.pathExtension.lowercased())
         // Render and encode once: a write failure retries only the write, never the full-canvas render
-        guard let data = canvasView.encodedComposition(format: format) else { return nil }
-        var savedURL: URL?
-        do {
-            try data.write(to: targetURL, options: .atomic)
-            savedURL = targetURL
-        } catch {
-            NSLog("Impact: Failed to save composition to %@: %@", targetURL.path, error.localizedDescription)
-            // The source folder may be read-only or gone (unmounted volume): keep the work in Pictures instead
-            // of losing it on close
-            if let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first,
-               pictures.standardizedFileURL != targetURL.deletingLastPathComponent().standardizedFileURL {
-                let stem = targetURL.deletingPathExtension().lastPathComponent
-                let ext = targetURL.pathExtension
-                var fallback = pictures.appendingPathComponent(targetURL.lastPathComponent)
-                var n = 2
-                while FileManager.default.fileExists(atPath: fallback.path) {
-                    fallback = pictures.appendingPathComponent("\(stem)-\(n).\(ext)")
-                    n += 1
-                }
-                do {
-                    try data.write(to: fallback, options: .atomic)
-                    savedURL = fallback
-                    lastSaveUsedFallbackFolder = true
-                    NSLog("Impact: Saved composition to fallback %@", fallback.path)
-                } catch {
-                    NSLog("Impact: Fallback save to %@ failed too: %@", fallback.path, error.localizedDescription)
-                }
-            }
-        }
-        guard let url = savedURL else { return nil }
+        guard let data = canvasView.encodedComposition(format: format),
+              let url = write(data, to: targetURL) else { return nil }
         savedEditSerial = document.editSerial
         return url
+    }
+
+    /// Writes `data` to `targetURL`, or to the fallback folder when that fails; returns where it went
+    private func write(_ data: Data, to targetURL: URL) -> URL? {
+        do {
+            try data.write(to: targetURL, options: .atomic)
+            return targetURL
+        } catch {
+            NSLog("Impact: Failed to save composition to %@: %@", targetURL.path, error.localizedDescription)
+            return writeToFallbackFolder(data, failedURL: targetURL)
+        }
+    }
+
+    /// The source folder may be read-only or gone (unmounted volume): keep the work in Pictures instead
+    /// of losing it on close
+    private func writeToFallbackFolder(_ data: Data, failedURL targetURL: URL) -> URL? {
+        guard let pictures = Self.saveFailureFallbackDirectory(),
+              pictures.standardizedFileURL != targetURL.deletingLastPathComponent().standardizedFileURL else { return nil }
+        let fallback = Self.firstFreeFallbackURL(in: pictures, for: targetURL)
+        do {
+            try data.write(to: fallback, options: .atomic)
+            lastSaveUsedFallbackFolder = true
+            NSLog("Impact: Saved composition to fallback %@", fallback.path)
+            return fallback
+        } catch {
+            NSLog("Impact: Fallback save to %@ failed too: %@", fallback.path, error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// `targetURL`'s file name in `folder`, or "<stem>-2.<ext>", "<stem>-3.<ext>"... when it is taken
+    static func firstFreeFallbackURL(in folder: URL, for targetURL: URL) -> URL {
+        let stem = targetURL.deletingPathExtension().lastPathComponent
+        let ext = targetURL.pathExtension
+        var fallback = folder.appendingPathComponent(targetURL.lastPathComponent)
+        var n = 2
+        while FileManager.default.fileExists(atPath: fallback.path) {
+            fallback = folder.appendingPathComponent("\(stem)-\(n).\(ext)")
+            n += 1
+        }
+        return fallback
     }
 
     private func setupContentView() {
@@ -445,11 +486,8 @@ public final class EditorPanel: NSPanel {
 
         updateMetaLabel()
 
-        document.onBoundsChanged = { [weak self, weak scrollView] _ in
-            guard let self = self, let sv = scrollView else { return }
-            self.canvasView.canvasBoundsDidChange()
-            sv.documentView?.needsDisplay = true
-            self.updateMetaLabel()
+        document.onBoundsChanged = { [weak self] _ in
+            self?.documentBoundsDidChange()
         }
 
         clipView.postsBoundsChangedNotifications = true
@@ -470,11 +508,24 @@ public final class EditorPanel: NSPanel {
             object: scrollView,
             queue: .main
         ) { [weak self] _ in
-            guard let self = self, let sv = self.scrollView else { return }
-            self.canvasView.zoomScale = sv.magnification
-            self.updateMetaLabel()
-            self.canvasView.needsDisplay = true
+            self?.liveMagnifyDidEnd()
         })
+    }
+
+    /// The document's canvas grew or shrank (elastic margins, crop)
+    func documentBoundsDidChange() {
+        guard let sv = scrollView else { return }
+        canvasView.canvasBoundsDidChange()
+        sv.documentView?.needsDisplay = true
+        updateMetaLabel()
+    }
+
+    /// A pinch zoom ended: the canvas takes the scroll view's final magnification
+    func liveMagnifyDidEnd() {
+        guard let sv = scrollView else { return }
+        canvasView.zoomScale = sv.magnification
+        updateMetaLabel()
+        canvasView.needsDisplay = true
     }
 
     public func setupWelcomeDropView() {
@@ -497,24 +548,30 @@ public final class EditorPanel: NSPanel {
 
     public static let defaultVersionTitle: String = {
         let versionStr = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let buildStr: String = {
-            if let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String, !b.isEmpty {
-                return b
-            }
-            if let resURL = Bundle.main.url(forResource: "BUILD_NUMBER", withExtension: nil),
-               let content = try? String(contentsOf: resURL, encoding: .utf8) {
-                let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            }
-            if let projURL = URL(string: "file:///Users/citizen/dev/shots/BUILD_NUMBER"),
-               let content = try? String(contentsOf: projURL, encoding: .utf8) {
-                let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            }
-            return "1"
-        }()
+        let buildStr = resolveBuildNumber(
+            bundleVersion: Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+            buildNumberFiles: [
+                Bundle.main.url(forResource: "BUILD_NUMBER", withExtension: nil),
+                URL(string: "file:///Users/citizen/dev/shots/BUILD_NUMBER")
+            ]
+        )
         return "Impact v\(versionStr) (Build \(buildStr))"
     }()
+
+    /// The bundle's build number, else the first non-empty BUILD_NUMBER file, else "1"
+    static func resolveBuildNumber(bundleVersion: String?, buildNumberFiles: [URL?]) -> String {
+        if let b = bundleVersion, !b.isEmpty {
+            return b
+        }
+        return buildNumberFiles.lazy.compactMap { $0.flatMap(trimmedFileContents(at:)) }.first ?? "1"
+    }
+
+    /// The file's text without surrounding whitespace; nil when unreadable or blank
+    static func trimmedFileContents(at url: URL) -> String? {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     public func updateVersionTitle() {
         self.title = EditorPanel.defaultVersionTitle
@@ -539,28 +596,20 @@ public final class EditorPanel: NSPanel {
         welcomeDropView = nil
         scrollView?.isHidden = false
 
-        newDoc.onBoundsChanged = { [weak self, weak scrollView] _ in
-            guard let self = self, let sv = scrollView else { return }
-            self.canvasView.canvasBoundsDidChange()
-            sv.documentView?.needsDisplay = true
-            self.updateMetaLabel()
+        newDoc.onBoundsChanged = { [weak self] _ in
+            self?.documentBoundsDidChange()
         }
 
         // Adjust window size to fit image if smaller than viewport
-        let visibleFrame = (self.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = Self.firstVisibleFrame(of: [screen, NSScreen.main, NSScreen.screens.first])
         let maxW = visibleFrame.width * 0.85
         let maxH = visibleFrame.height * 0.85
         let imgW = CGFloat(image.width)
         let imgH = CGFloat(image.height)
         let windowW = min(maxW, max(frame.width, max(600.0, imgW + 40.0)))
         let windowH = min(maxH, max(frame.height, max(400.0, imgH + 80.0)))
-
-        let currentMidX = frame.midX
-        let currentMidY = frame.midY
-        let newX = max(visibleFrame.minX, min(currentMidX - windowW / 2.0, visibleFrame.maxX - windowW))
-        let newY = max(visibleFrame.minY, min(currentMidY - windowH / 2.0, visibleFrame.maxY - windowH))
-        setFrame(NSRect(x: newX, y: newY, width: windowW, height: windowH), display: true, animate: true)
+        let size = CGSize(width: windowW, height: windowH)
+        setFrame(Self.frame(of: size, centeredAt: NSPoint(x: frame.midX, y: frame.midY), within: visibleFrame), display: true, animate: true)
 
         updateVersionTitle()
         updateMetaLabel()
@@ -587,20 +636,45 @@ public final class EditorPanel: NSPanel {
                height: min(visibleFrame.height * 0.85, max(400.0, canvas.height + 80.0)))
     }
 
+    /// The visible frame of the first screen given, or a 1440×900 stand-in when there is none
+    static func firstVisibleFrame(of screens: [NSScreen?]) -> NSRect {
+        screens.lazy.compactMap { $0 }.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    /// A frame of `size` centered on `center`, moved as needed to stay inside `visibleFrame`
+    static func frame(of size: CGSize, centeredAt center: NSPoint, within visibleFrame: NSRect) -> NSRect {
+        let x = max(visibleFrame.minX, min(center.x - size.width / 2.0, visibleFrame.maxX - size.width))
+        let y = max(visibleFrame.minY, min(center.y - size.height / 2.0, visibleFrame.maxY - size.height))
+        return NSRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
     /// Resizes the window (larger or smaller) to fit the canvas as when an image opens, keeping its center
     /// on screen, then fits the canvas in it. Used when a crop, or undoing one, replaces the image.
     public func fitWindowToCanvas() {
         guard hasImage else { return }
-        let visibleFrame = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = Self.firstVisibleFrame(of: [screen, NSScreen.main, NSScreen.screens.first])
         let size = Self.fittedWindowSize(canvas: document.activeCanvasBounds.size, visibleFrame: visibleFrame)
-        let x = max(visibleFrame.minX, min(frame.midX - size.width / 2.0, visibleFrame.maxX - size.width))
-        let y = max(visibleFrame.minY, min(frame.midY - size.height / 2.0, visibleFrame.maxY - size.height))
-        let target = NSRect(x: x, y: y, width: size.width, height: size.height).integral
+        let target = Self.frame(of: size, centeredAt: NSPoint(x: frame.midX, y: frame.midY), within: visibleFrame).integral
         if target != frame {
             setFrame(target, display: true, animate: isVisible)
         }
         scaleToFit()
+    }
+
+    /// Magnification that fits the image: 100% when it fits the viewport (less padding), else the best fit
+    /// (never below `minMagnification`). nil when the viewport or the image is empty.
+    static func fitMagnification(image: CGSize, viewport: CGSize, minMagnification: CGFloat) -> CGFloat? {
+        guard hasArea(viewport), hasArea(image) else { return nil }
+        let padding: CGFloat = 32.0
+        let availableW = max(50.0, viewport.width - padding)
+        let availableH = max(50.0, viewport.height - padding)
+        // Both ratios >= 1 exactly when the image fits the available area
+        let fitScale = min(availableW / image.width, availableH / image.height)
+        return fitScale >= 1.0 ? 1.0 : max(minMagnification, fitScale)
+    }
+
+    static func hasArea(_ size: CGSize) -> Bool {
+        size.width > 0 && size.height > 0
     }
 
     /// Scales the image: if smaller than viewport, center at 100% (1.0). If larger, scale to best fit centered.
@@ -609,24 +683,12 @@ public final class EditorPanel: NSPanel {
         sv.layoutSubtreeIfNeeded()
 
         let viewport = sv.contentView.frame.size
-        guard viewport.width > 0 && viewport.height > 0 else { return }
-
-        let imgW = document.activeCanvasBounds.width
-        let imgH = document.activeCanvasBounds.height
-        guard imgW > 0 && imgH > 0 else { return }
-
-        let padding: CGFloat = 32.0
-        let availableW = max(50.0, viewport.width - padding)
-        let availableH = max(50.0, viewport.height - padding)
-
-        if imgW <= availableW && imgH <= availableH {
-            // If image is smaller than available viewport, show it at 100% scale
-            sv.magnification = 1.0
-        } else {
-            // If image is larger than available viewport, scale it to best fit centered
-            let fitScale = min(availableW / imgW, availableH / imgH)
-            sv.magnification = max(sv.minMagnification, fitScale)
-        }
+        guard let magnification = Self.fitMagnification(
+            image: document.activeCanvasBounds.size,
+            viewport: viewport,
+            minMagnification: sv.minMagnification
+        ) else { return }
+        sv.magnification = magnification
 
         let docW = canvasView.frame.width
         let docH = canvasView.frame.height
@@ -773,23 +835,7 @@ public final class EditorPanel: NSPanel {
     }
 
     public func handleZoomWheel(with event: NSEvent) {
-        guard let sv = scrollView else { return }
-
-        let delta: CGFloat
-        if event.hasPreciseScrollingDeltas {
-            delta = event.scrollingDeltaY != 0 ? event.scrollingDeltaY : event.scrollingDeltaX
-        } else {
-            delta = event.deltaY != 0 ? event.deltaY : event.scrollingDeltaY
-        }
-        guard delta != 0 else { return }
-
-        let factor: CGFloat
-        if event.hasPreciseScrollingDeltas {
-            factor = pow(1.008, delta)
-        } else {
-            let steps = event.deltaY != 0 ? event.deltaY : (delta > 0 ? 1.0 : -1.0)
-            factor = pow(1.15, steps)
-        }
+        guard let sv = scrollView, let factor = Self.wheelZoomFactor(for: event) else { return }
 
         let oldMag = sv.magnification
         let newMag = max(sv.minMagnification, min(sv.maxMagnification, oldMag * factor))
@@ -803,6 +849,27 @@ public final class EditorPanel: NSPanel {
         sv.setMagnification(newMag, centeredAt: anchor)
         canvasView.zoomScale = sv.magnification
         updateMetaLabel()
+    }
+
+    /// The magnification factor of a Cmd + scroll event; nil when it scrolls by nothing
+    static func wheelZoomFactor(for event: NSEvent) -> CGFloat? {
+        event.hasPreciseScrollingDeltas
+            ? preciseWheelZoomFactor(scrollingDeltaX: event.scrollingDeltaX, scrollingDeltaY: event.scrollingDeltaY)
+            : lineWheelZoomFactor(deltaY: event.deltaY, scrollingDeltaY: event.scrollingDeltaY)
+    }
+
+    /// Trackpad / smooth wheel: zooms in proportion to the distance scrolled
+    static func preciseWheelZoomFactor(scrollingDeltaX: CGFloat, scrollingDeltaY: CGFloat) -> CGFloat? {
+        let delta = scrollingDeltaY != 0 ? scrollingDeltaY : scrollingDeltaX
+        return delta != 0 ? pow(1.008, delta) : nil
+    }
+
+    /// Notched wheel: 15% per line
+    static func lineWheelZoomFactor(deltaY: CGFloat, scrollingDeltaY: CGFloat) -> CGFloat? {
+        let delta = deltaY != 0 ? deltaY : scrollingDeltaY
+        guard delta != 0 else { return nil }
+        let steps = deltaY != 0 ? deltaY : (delta > 0 ? 1.0 : -1.0)
+        return pow(1.15, steps)
     }
     // MARK: - Drag and Drop Support
 
@@ -852,12 +919,7 @@ public final class EditorPanel: NSPanel {
     }
 
     private func extractImageURL(from sender: NSDraggingInfo) -> URL? {
-        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-              let first = urls.first else {
-            return nil
-        }
-        let ext = first.pathExtension.lowercased()
-        return WelcomeDropView.supportedExtensions.contains(ext) ? first : nil
+        WelcomeDropView.imageURL(on: sender.draggingPasteboard)
     }
 }
 
@@ -918,12 +980,7 @@ final class EditorScrollView: NSScrollView {
     }
 
     private func extractImageURL(from sender: NSDraggingInfo) -> URL? {
-        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-              let first = urls.first else {
-            return nil
-        }
-        let ext = first.pathExtension.lowercased()
-        return WelcomeDropView.supportedExtensions.contains(ext) ? first : nil
+        WelcomeDropView.imageURL(on: sender.draggingPasteboard)
     }
 }
 

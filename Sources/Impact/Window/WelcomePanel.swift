@@ -73,20 +73,33 @@ public final class WelcomePanel: NSPanel {
         close()
     }
 
+    /// Opens the image file dialog (Cmd+O). Tests replace it: the real dialog runs modally.
+    var openImageDialog: () -> Void = { ImpactAppCoordinator.shared.openImageFileDialog() }
+
+    enum KeyCommand {
+        case close
+        case open
+    }
+
+    /// Escape and Cmd+W close the panel, Cmd+O opens an image; nil for every other key
+    static func keyCommand(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, characters: String?) -> KeyCommand? {
+        if keyCode == 53 { // Escape
+            return .close
+        }
+        guard modifiers.contains(.command) else { return nil }
+        switch characters?.lowercased() {
+        case "o": return .open
+        case "w": return .close
+        default: return nil
+        }
+    }
+
     override public func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
-            close()
-            return
+        switch Self.keyCommand(keyCode: event.keyCode, modifiers: event.modifierFlags, characters: event.charactersIgnoringModifiers) {
+        case .close?: close()
+        case .open?: openImageDialog()
+        case nil: super.keyDown(with: event)
         }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "o" {
-            ImpactAppCoordinator.shared.openImageFileDialog()
-            return
-        }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "w" {
-            close()
-            return
-        }
-        super.keyDown(with: event)
     }
 }
 
@@ -254,32 +267,36 @@ public final class WelcomeDropView: NSView {
         let cornerRadius: CGFloat = 16.0
         let path = NSBezierPath(roundedRect: dropRect, xRadius: cornerRadius, yRadius: cornerRadius)
 
+        let style = dropZoneStyle
+        style.fill.setFill()
+        path.fill()
+
+        style.stroke.setStroke()
+        let pattern: [CGFloat] = [6.0, 4.0]
+        path.setLineDash(pattern, count: pattern.count, phase: 0.0)
+        path.lineWidth = style.lineWidth
+        path.stroke()
+
+        iconImageView.contentTintColor = style.icon
+    }
+
+    struct DropZoneStyle {
+        let fill: NSColor
+        let stroke: NSColor
+        let lineWidth: CGFloat
+        let icon: NSColor
+    }
+
+    /// Colors of the dashed drop zone: blue while a file is dragged over, brighter while hovered
+    var dropZoneStyle: DropZoneStyle {
         if isDragTarget {
-            NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.14).setFill()
-            path.fill()
-
-            let strokeColor = NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.95)
-            strokeColor.setStroke()
-            let pattern: [CGFloat] = [6.0, 4.0]
-            path.setLineDash(pattern, count: pattern.count, phase: 0.0)
-            path.lineWidth = 2.0
-            path.stroke()
-
-            iconImageView.contentTintColor = strokeColor
-        } else {
-            let fillColor = isHovered ? ImpactTheme.dropZoneFillHover : ImpactTheme.dropZoneFill
-            fillColor.setFill()
-            path.fill()
-
-            let strokeColor = isHovered ? ImpactTheme.dropZoneStrokeHover : ImpactTheme.dropZoneStroke
-            strokeColor.setStroke()
-            let pattern: [CGFloat] = [6.0, 4.0]
-            path.setLineDash(pattern, count: pattern.count, phase: 0.0)
-            path.lineWidth = 1.5
-            path.stroke()
-
-            iconImageView.contentTintColor = isHovered ? ImpactTheme.welcomeIconHover : ImpactTheme.welcomeIcon
+            let blue = NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.95)
+            return DropZoneStyle(fill: NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.14), stroke: blue, lineWidth: 2.0, icon: blue)
         }
+        if isHovered {
+            return DropZoneStyle(fill: ImpactTheme.dropZoneFillHover, stroke: ImpactTheme.dropZoneStrokeHover, lineWidth: 1.5, icon: ImpactTheme.welcomeIconHover)
+        }
+        return DropZoneStyle(fill: ImpactTheme.dropZoneFill, stroke: ImpactTheme.dropZoneStroke, lineWidth: 1.5, icon: ImpactTheme.welcomeIcon)
     }
 
     override public func viewDidChangeEffectiveAppearance() {
@@ -290,12 +307,16 @@ public final class WelcomeDropView: NSView {
     // MARK: - Drag and Drop Handling
 
     public func extractImageURL(from sender: NSDraggingInfo) -> URL? {
-        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+        Self.imageURL(on: sender.draggingPasteboard)
+    }
+
+    /// The first file URL on `pasteboard` when it is an image type Impact opens
+    static func imageURL(on pasteboard: NSPasteboard) -> URL? {
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
               let first = urls.first else {
             return nil
         }
-        let ext = first.pathExtension.lowercased()
-        return Self.supportedExtensions.contains(ext) ? first : nil
+        return supportedExtensions.contains(first.pathExtension.lowercased()) ? first : nil
     }
 
     override public func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

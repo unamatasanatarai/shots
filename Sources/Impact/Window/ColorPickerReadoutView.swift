@@ -19,46 +19,58 @@ public struct PixelSample: Equatable {
     /// Samples `image` around pixel (`x`, `y`) (top-left origin). Only the small neighborhood is cropped and
     /// color-converted, so this stays cheap on every mouse move even for very large images.
     public static func sample(_ image: CGImage, x: Int, y: Int, columns: Int, rows: Int) -> PixelSample? {
+        guard let ctx = makePatchContext(columns: columns, rows: rows) else { return nil }
+        drawNeighborhood(of: image, x: x, y: y, into: ctx, columns: columns, rows: rows)
+        guard let patch = ctx.makeImage() else { return nil }
+        let hex = contains(image, x: x, y: y) ? centerHex(of: ctx, columns: columns, rows: rows) : nil
+        return PixelSample(patch: patch, hex: hex)
+    }
+
+    /// A cleared sRGB bitmap of `columns` x `rows` pixels; nil for an empty size
+    static func makePatchContext(columns: Int, rows: Int) -> CGContext? {
         guard columns > 0, rows > 0 else { return nil }
-        let bytesPerRow = columns * 4
-        guard let ctx = CGContext(
+        let ctx = CGContext(
             data: nil,
             width: columns,
             height: rows,
             bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
+            bytesPerRow: columns * 4,
             space: sRGB,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        ctx.interpolationQuality = .none
-        ctx.clear(CGRect(x: 0, y: 0, width: columns, height: rows))
+        )
+        ctx?.interpolationQuality = .none
+        ctx?.clear(CGRect(x: 0, y: 0, width: columns, height: rows))
+        return ctx
+    }
 
+    /// Draws the part of `image` around (`x`, `y`) that lies inside the image; the rest stays transparent
+    static func drawNeighborhood(of image: CGImage, x: Int, y: Int, into ctx: CGContext, columns: Int, rows: Int) {
         // Region in image pixels (top-left origin, like CGImage.cropping)
         let region = CGRect(x: x - columns / 2, y: y - rows / 2, width: columns, height: rows)
         let imageRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let visible = region.intersection(imageRect)
-        if !visible.isNull, !visible.isEmpty, let crop = image.cropping(to: visible) {
-            // The bitmap context has a bottom-left origin
-            let localX = visible.minX - region.minX
-            let localTop = visible.minY - region.minY
-            let drawY = CGFloat(rows) - localTop - visible.height
-            ctx.draw(crop, in: CGRect(x: localX, y: drawY, width: visible.width, height: visible.height))
-        }
-        guard let patch = ctx.makeImage() else { return nil }
+        guard !visible.isNull, !visible.isEmpty, let crop = image.cropping(to: visible) else { return }
+        // The bitmap context has a bottom-left origin
+        let localX = visible.minX - region.minX
+        let localTop = visible.minY - region.minY
+        let drawY = CGFloat(rows) - localTop - visible.height
+        ctx.draw(crop, in: CGRect(x: localX, y: drawY, width: visible.width, height: visible.height))
+    }
 
-        var hex: String?
-        let centerInside = x >= 0 && y >= 0 && x < image.width && y < image.height
-        if centerInside, let data = ctx.data {
-            // Bitmap memory starts with the top row
-            let offset = (rows / 2) * bytesPerRow + (columns / 2) * 4
-            let px = data.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-            let a = Int(px[3])
-            if a > 0 {
-                func unpremultiply(_ c: UInt8) -> Int { a == 255 ? Int(c) : min(255, (Int(c) * 255 + a / 2) / a) }
-                hex = String(format: "#%02X%02X%02X", unpremultiply(px[0]), unpremultiply(px[1]), unpremultiply(px[2]))
-            }
-        }
-        return PixelSample(patch: patch, hex: hex)
+    static func contains(_ image: CGImage, x: Int, y: Int) -> Bool {
+        x >= 0 && y >= 0 && x < image.width && y < image.height
+    }
+
+    /// "#RRGGBB" of the patch's center pixel, or nil when it is fully transparent
+    static func centerHex(of ctx: CGContext, columns: Int, rows: Int) -> String? {
+        guard let data = ctx.data else { return nil }
+        // Bitmap memory starts with the top row
+        let offset = (rows / 2) * columns * 4 + (columns / 2) * 4
+        let px = data.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+        let a = Int(px[3])
+        guard a > 0 else { return nil }
+        func unpremultiply(_ c: UInt8) -> Int { a == 255 ? Int(c) : min(255, (Int(c) * 255 + a / 2) / a) }
+        return String(format: "#%02X%02X%02X", unpremultiply(px[0]), unpremultiply(px[1]), unpremultiply(px[2]))
     }
 }
 
@@ -235,7 +247,12 @@ public final class ColorPickerReadoutView: NSView {
         hintLabel.alphaValue = hex == nil ? 0.45 : 1.0
         swatchView.layer?.backgroundColor = hex.map { NSColor(hex: $0).cgColor } ?? NSColor.clear.cgColor
         swatchView.layer?.borderColor = resolvedCGColor(ImpactTheme.swatchBorder)
-        layer?.backgroundColor = isHovered && hex != nil ? resolvedCGColor(ImpactTheme.hoverFill) : NSColor.clear.cgColor
+        layer?.backgroundColor = showsHoverHighlight ? resolvedCGColor(ImpactTheme.hoverFill) : NSColor.clear.cgColor
+    }
+
+    /// Hovering highlights the readout only when there is a color to copy
+    var showsHoverHighlight: Bool {
+        isHovered && hex != nil
     }
 
     override public func viewDidChangeEffectiveAppearance() {

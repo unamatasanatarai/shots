@@ -74,9 +74,14 @@ public final class EditorTooltipWindow: NSWindow {
 
         currentTargetView = view
         pendingTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self, weak view] _ in
-            guard let self = self, let target = view, self.currentTargetView == target else { return }
-            self.show(text: text, for: target)
+            self?.showIfStillTargeted(text: text, view: view)
         }
+    }
+
+    /// The scheduled delay ended: shows the tooltip unless the pointer moved on (or the view went away)
+    func showIfStillTargeted(text: String, view: NSView?) {
+        guard let target = view, currentTargetView == target else { return }
+        show(text: text, for: target)
     }
 
     private func show(text: String, for view: NSView) {
