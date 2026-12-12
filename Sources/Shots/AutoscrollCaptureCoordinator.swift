@@ -159,18 +159,18 @@ public final class AutoscrollCaptureCoordinator: NSObject {
                 return
             }
 
-            // Only the newly revealed rows of each frame are kept; the frames themselves are released
-            let maxHeight = ScrollingCaptureService.maxAllowedHeight
-            let stitcher = ScrollStitcher(firstFrame: firstFrame, maxHeight: maxHeight)
-            var lastPixels = FramePixels(firstFrame)
-            var consecutiveIdenticalCount = 0
             let maxSteps = 80 // Safety ceiling: prevents runaway loops on infinite feeds
             let speedConfig = AppSettings.shared.captureSnapshot.scrollingCaptureSpeed
             let scrollPixels = speedConfig.scrollDeltaPixels(forRegionHeight: regionRect.height)
             let stepDelay = speedConfig.stepDelayMicroseconds
-            // The posted scroll in frame pixels (frames are captured at backing scale)
-            let pixelsPerPoint = regionRect.height > 0 ? CGFloat(firstFrame.height) / regionRect.height : 1
-            let expectedShift = Int((CGFloat(abs(scrollPixels)) * pixelsPerPoint).rounded())
+            // Only the newly revealed rows of each frame are kept; the frames themselves are released
+            let stepper = AutoscrollStepper(
+                firstFrame: firstFrame,
+                maxHeight: ScrollingCaptureService.maxAllowedHeight,
+                expectedShift: AutoscrollStepper.expectedShift(
+                    scrollPixels: scrollPixels, frameHeight: firstFrame.height, regionHeight: regionRect.height
+                )
+            )
 
             for _ in 0..<maxSteps {
                 guard !self.isAborted && !self.isFinishedEarly else { break }
@@ -185,27 +185,7 @@ public final class AutoscrollCaptureCoordinator: NSObject {
 
                 let reachedEnd: Bool = autoreleasepool {
                     // Capture next frame
-                    guard let currentFrame = CaptureService.shared.captureRegion(displayID: displayID, selRect: regionRect, in: screenSize) else {
-                        return true
-                    }
-
-                    // Detect vertical pixel offset
-                    let currentPixels = FramePixels(currentFrame)
-                    let shift = ScrollingCaptureService.shared.detectVerticalOffset(
-                        between: lastPixels, and: currentPixels, expectedShift: expectedShift > 0 ? expectedShift : nil
-                    )
-
-                    // No movement, or no overlap found at all (a full-height "shift"): appending the whole frame
-                    // would stitch a duplicate or a discontinuity, so it counts toward stopping instead
-                    if shift == 0 || shift >= currentFrame.height {
-                        consecutiveIdenticalCount += 1
-                        // If content didn't move 2 consecutive times, bottom of page is reached
-                        return consecutiveIdenticalCount >= 2
-                    }
-                    consecutiveIdenticalCount = 0
-                    stitcher.append(currentFrame, newRows: shift)
-                    lastPixels = currentPixels
-                    return stitcher.isFull
+                    stepper.consume(CaptureService.shared.captureRegion(displayID: displayID, selRect: regionRect, in: screenSize))
                 }
                 if reachedEnd { break }
             }
@@ -224,7 +204,7 @@ public final class AutoscrollCaptureCoordinator: NSObject {
                 return
             }
 
-            let finalImage = stitcher.makeImage() ?? firstFrame
+            let finalImage = stepper.stitcher.makeImage() ?? firstFrame
 
             let lastRecord = LastCaptureRecord(
                 mode: .scrolling(rect: regionRect, screenFrame: screenFrame, displayID: displayID)
@@ -295,28 +275,45 @@ public final class AutoscrollCaptureCoordinator: NSObject {
 
         // Local monitor when Shots receives events
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Esc: Abort immediately without saving
-                self?.abortAutoscroll()
-                return nil
-            } else if event.keyCode == 36 || event.keyCode == 49 { // Return, Space: Finish and save
-                self?.finishAutoscroll()
-                return nil
-            }
-            return event
+            Self.handleLocalKeyDown(event) { self?.perform($0) }
         }
 
         // Global monitor while user is in target window/app
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Esc: Abort immediately without saving
-                DispatchQueue.main.async {
-                    self?.abortAutoscroll()
-                }
-            } else if event.keyCode == 36 || event.keyCode == 49 { // Return, Space: Finish and save
-                DispatchQueue.main.async {
-                    self?.finishAutoscroll()
-                }
+            guard let action = Self.hudKeyAction(forKeyCode: event.keyCode) else { return }
+            DispatchQueue.main.async {
+                self?.perform(action)
             }
         }
+    }
+
+    enum HUDKeyAction: Equatable {
+        /// Esc: abort immediately without saving
+        case abort
+        /// Return, Space: finish and save
+        case finish
+    }
+
+    static func hudKeyAction(forKeyCode keyCode: UInt16) -> HUDKeyAction? {
+        switch keyCode {
+        case 53: return .abort
+        case 36, 49: return .finish
+        default: return nil
+        }
+    }
+
+    func perform(_ action: HUDKeyAction) {
+        switch action {
+        case .abort: abortAutoscroll()
+        case .finish: finishAutoscroll()
+        }
+    }
+
+    /// Local key monitor: HUD keys are handled and swallowed, others pass through
+    static func handleLocalKeyDown(_ event: NSEvent, perform: (HUDKeyAction) -> Void) -> NSEvent? {
+        guard let action = hudKeyAction(forKeyCode: event.keyCode) else { return event }
+        perform(action)
+        return nil
     }
 
     public func abortAutoscroll() {
@@ -338,18 +335,63 @@ public final class AutoscrollCaptureCoordinator: NSObject {
     }
 
     private func dismissHUD() {
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
+        Self.removeMonitor(&localKeyMonitor)
+        Self.removeMonitor(&globalKeyMonitor)
+        hudWindow?.orderOut(nil)
+        hudWindow = nil
+    }
+
+    /// Removes an installed event monitor and clears its slot
+    static func removeMonitor(_ monitor: inout Any?, remove: (Any) -> Void = NSEvent.removeMonitor) {
+        guard let installed = monitor else { return }
+        remove(installed)
+        monitor = nil
+    }
+}
+
+// MARK: - Autoscroll Step Logic
+
+/// Consumes the frames of an autoscroll session: appends each frame's newly revealed rows and decides
+/// when capturing should stop (bottom of the page reached, or the stitched image is full)
+final class AutoscrollStepper {
+    let stitcher: ScrollStitcher
+    private var lastPixels: FramePixels
+    private(set) var consecutiveIdenticalCount = 0
+    private let expectedShift: Int?
+
+    init(firstFrame: CGImage, maxHeight: Int, expectedShift: Int) {
+        stitcher = ScrollStitcher(firstFrame: firstFrame, maxHeight: maxHeight)
+        lastPixels = FramePixels(firstFrame)
+        self.expectedShift = expectedShift > 0 ? expectedShift : nil
+    }
+
+    /// The posted scroll in frame pixels (frames are captured at backing scale)
+    static func expectedShift(scrollPixels: Int32, frameHeight: Int, regionHeight: CGFloat) -> Int {
+        let pixelsPerPoint = regionHeight > 0 ? CGFloat(frameHeight) / regionHeight : 1
+        return Int((CGFloat(abs(scrollPixels)) * pixelsPerPoint).rounded())
+    }
+
+    /// Takes the next captured frame (nil when the capture failed); returns true when capturing should stop
+    func consume(_ frame: CGImage?) -> Bool {
+        guard let currentFrame = frame else { return true }
+
+        // Detect vertical pixel offset
+        let currentPixels = FramePixels(currentFrame)
+        let shift = ScrollingCaptureService.shared.detectVerticalOffset(
+            between: lastPixels, and: currentPixels, expectedShift: expectedShift
+        )
+
+        // No movement, or no overlap found at all (a full-height "shift"): appending the whole frame
+        // would stitch a duplicate or a discontinuity, so it counts toward stopping instead
+        if shift == 0 || shift >= currentFrame.height {
+            consecutiveIdenticalCount += 1
+            // If content didn't move 2 consecutive times, bottom of page is reached
+            return consecutiveIdenticalCount >= 2
         }
-        if let monitor = globalKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalKeyMonitor = nil
-        }
-        if let window = hudWindow {
-            window.orderOut(nil)
-            hudWindow = nil
-        }
+        consecutiveIdenticalCount = 0
+        stitcher.append(currentFrame, newRows: shift)
+        lastPixels = currentPixels
+        return stitcher.isFull
     }
 }
 

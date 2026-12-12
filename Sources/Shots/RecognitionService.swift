@@ -75,29 +75,56 @@ public final class RecognitionService {
         request.symbologies = [.qr]
 
         try performRequests([request], on: image)
+        return Self.qrItems(from: Self.barcodeHits(request.results))
+    }
 
-        guard let results = request.results else {
-            return []
+    /// The parts of a barcode observation recognition uses (observations cannot be built in tests)
+    struct BarcodeHit: Equatable {
+        let symbology: VNBarcodeSymbology
+        let payload: String?
+        let confidence: Float
+
+        /// The decoded payload, nil when missing or empty
+        var nonEmptyPayload: String? {
+            payload.flatMap { $0.isEmpty ? nil : $0 }
         }
 
+        /// Not a QR or micro QR code
+        var isOneDimensional: Bool {
+            symbology != .qr && symbology != .microQR
+        }
+    }
+
+    static func barcodeHits(_ observations: [VNBarcodeObservation]?) -> [BarcodeHit] {
+        (observations ?? []).map {
+            BarcodeHit(symbology: $0.symbology, payload: $0.payloadStringValue, confidence: $0.confidence)
+        }
+    }
+
+    /// QR codes with a payload, first occurrence of each payload, in observation order
+    static func qrItems(from hits: [BarcodeHit]) -> [RecognitionItem] {
         var seen = Set<String>()
-        var items: [RecognitionItem] = []
-        for observation in results {
-            guard observation.symbology == .qr,
-                  let payload = observation.payloadStringValue,
-                  !payload.isEmpty else {
-                continue
+        return hits.compactMap { hit in
+            guard hit.symbology == .qr, let payload = hit.nonEmptyPayload, seen.insert(payload).inserted else {
+                return nil
             }
-            if seen.insert(payload).inserted {
-                items.append(RecognitionItem(
-                    type: .qrCode,
-                    payload: payload,
-                    confidence: observation.confidence,
-                    symbology: "QR"
-                ))
-            }
+            return RecognitionItem(type: .qrCode, payload: payload, confidence: hit.confidence, symbology: "QR")
         }
-        return items
+    }
+
+    /// 1D barcodes with a payload, first occurrence of each symbology and payload, in observation order
+    static func barcodeItems(from hits: [BarcodeHit]) -> [RecognitionItem] {
+        var seen = Set<String>()
+        return hits.compactMap { hit in
+            guard hit.isOneDimensional, let payload = hit.nonEmptyPayload,
+                  seen.insert("\(hit.symbology.rawValue):\(payload)").inserted else {
+                return nil
+            }
+            return RecognitionItem(
+                type: .barcode, payload: payload, confidence: hit.confidence,
+                symbology: friendlySymbologyName(for: hit.symbology)
+            )
+        }
     }
 
     // MARK: - 1D Barcode Recognition
@@ -126,49 +153,30 @@ public final class RecognitionService {
         request.symbologies = RecognitionService.oneDimensionalBarcodeSymbologies
 
         try performRequests([request], on: image)
-
-        guard let results = request.results else {
-            return []
-        }
-
-        var seen = Set<String>()
-        var items: [RecognitionItem] = []
-        for observation in results {
-            guard observation.symbology != .qr,
-                  observation.symbology != .microQR,
-                  let payload = observation.payloadStringValue,
-                  !payload.isEmpty else {
-                continue
-            }
-            let key = "\(observation.symbology.rawValue):\(payload)"
-            if seen.insert(key).inserted {
-                let symbologyName = friendlySymbologyName(for: observation.symbology)
-                items.append(RecognitionItem(
-                    type: .barcode,
-                    payload: payload,
-                    confidence: observation.confidence,
-                    symbology: symbologyName
-                ))
-            }
-        }
-        return items
+        return Self.barcodeItems(from: Self.barcodeHits(request.results))
     }
+
+    /// Display names of the supported symbologies
+    private static let friendlySymbologyNames: [VNBarcodeSymbology: String] = [
+        .code128: "Code 128",
+        .code39: "Code 39", .code39Checksum: "Code 39", .code39FullASCII: "Code 39", .code39FullASCIIChecksum: "Code 39",
+        .code93: "Code 93", .code93i: "Code 93",
+        .ean13: "EAN-13",
+        .ean8: "EAN-8",
+        .upce: "UPC-E",
+        .codabar: "Codabar",
+        .i2of5: "Interleaved 2 of 5", .i2of5Checksum: "Interleaved 2 of 5",
+        .itf14: "ITF-14",
+        .qr: "QR"
+    ]
 
     /// Maps a Vision barcode symbology to a user-friendly display string.
     public func friendlySymbologyName(for symbology: VNBarcodeSymbology) -> String {
-        switch symbology {
-        case .code128: return "Code 128"
-        case .code39, .code39Checksum, .code39FullASCII, .code39FullASCIIChecksum: return "Code 39"
-        case .code93, .code93i: return "Code 93"
-        case .ean13: return "EAN-13"
-        case .ean8: return "EAN-8"
-        case .upce: return "UPC-E"
-        case .codabar: return "Codabar"
-        case .i2of5, .i2of5Checksum: return "Interleaved 2 of 5"
-        case .itf14: return "ITF-14"
-        case .qr: return "QR"
-        default: return symbology.rawValue
-        }
+        Self.friendlySymbologyName(for: symbology)
+    }
+
+    static func friendlySymbologyName(for symbology: VNBarcodeSymbology) -> String {
+        friendlySymbologyNames[symbology] ?? symbology.rawValue
     }
 
     // MARK: - OCR Text Recognition
@@ -188,31 +196,24 @@ public final class RecognitionService {
 
         try performRequests([request], on: image)
 
-        guard let results = request.results else {
-            return []
-        }
+        let results = request.results ?? []
 
         // Sort observations into natural reading order: rows top-to-bottom, then left-to-right.
         // Boxes are converted to pixels so row grouping does not depend on the image aspect ratio.
         let pixelBoxes = results.map {
             VNImageRectForNormalizedRect($0.boundingBox, image.width, image.height)
         }
-        let sortedResults = RecognitionService.readingOrder(of: pixelBoxes).map { results[$0] }
-
-        var items: [RecognitionItem] = []
-        for observation in sortedResults {
-            guard let topCandidate = observation.topCandidates(1).first,
-                  !topCandidate.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
+        return RecognitionService.readingOrder(of: pixelBoxes).compactMap { index in
+            results[index].topCandidates(1).first.flatMap {
+                RecognitionService.textItem(string: $0.string, confidence: $0.confidence)
             }
-            items.append(RecognitionItem(
-                type: .text,
-                payload: topCandidate.string,
-                confidence: topCandidate.confidence,
-                symbology: nil
-            ))
         }
-        return items
+    }
+
+    /// A text item for a recognized string, nil when it is only whitespace
+    static func textItem(string: String, confidence: Float) -> RecognitionItem? {
+        guard !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return RecognitionItem(type: .text, payload: string, confidence: confidence, symbology: nil)
     }
 
 
@@ -230,15 +231,9 @@ public final class RecognitionService {
         var rows: [(anchor: CGRect, members: [Int])] = []
         for index in byTop {
             let box = boxes[index]
-            if let last = rows.last {
-                let anchor = last.anchor
-                // Same line when either box's vertical centre falls inside the other's extent
-                let sameRow = (box.midY >= anchor.minY && box.midY <= anchor.maxY)
-                    || (anchor.midY >= box.minY && anchor.midY <= box.maxY)
-                if sameRow {
-                    rows[rows.count - 1].members.append(index)
-                    continue
-                }
+            if let last = rows.last, isSameLine(box, last.anchor) {
+                rows[rows.count - 1].members.append(index)
+                continue
             }
             rows.append((anchor: box, members: [index]))
         }
@@ -246,6 +241,12 @@ public final class RecognitionService {
         return rows.flatMap { row in
             row.members.sorted { boxes[$0].minX < boxes[$1].minX }
         }
+    }
+
+    /// Same line when either box's vertical centre falls inside the other's extent
+    static func isSameLine(_ box: CGRect, _ anchor: CGRect) -> Bool {
+        (box.midY >= anchor.minY && box.midY <= anchor.maxY)
+            || (anchor.midY >= box.minY && anchor.midY <= box.maxY)
     }
 
     private static let allBarcodeSymbologies: [VNBarcodeSymbology] = [.qr] + oneDimensionalBarcodeSymbologies
@@ -264,47 +265,30 @@ public final class RecognitionService {
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
         try handler.perform([barcodeRequest])
 
-        if let results = barcodeRequest.results, !results.isEmpty {
-            // Check for QR first
-            for obs in results {
-                if obs.symbology == .qr, let payload = obs.payloadStringValue, !payload.isEmpty {
-                    return RecognitionItem(
-                        type: .qrCode,
-                        payload: payload,
-                        confidence: obs.confidence,
-                        symbology: "QR"
-                    )
-                }
-            }
-            // Check for 1D barcode next
-            for obs in results {
-                if obs.symbology != .qr && obs.symbology != .microQR,
-                   let payload = obs.payloadStringValue, !payload.isEmpty {
-                    let symbologyName = friendlySymbologyName(for: obs.symbology)
-                    return RecognitionItem(
-                        type: .barcode,
-                        payload: payload,
-                        confidence: obs.confidence,
-                        symbology: symbologyName
-                    )
-                }
-            }
+        if let barcode = Self.preferredBarcodeItem(in: Self.barcodeHits(barcodeRequest.results)) {
+            return barcode
         }
 
         // 2. Fallback to OCR Text Extraction
-        let textItems = try recognizeText(in: image)
-        if !textItems.isEmpty {
-            let combinedText = textItems.map { $0.payload }.joined(separator: "\n")
-            let avgConfidence = textItems.reduce(0.0) { $0 + $1.confidence } / Float(textItems.count)
-            return RecognitionItem(
-                type: .text,
-                payload: combinedText,
-                confidence: avgConfidence,
-                symbology: nil
-            )
-        }
+        return Self.combinedTextItem(try recognizeText(in: image))
+    }
 
-        return nil
+    /// The first QR code, else the first 1D barcode
+    static func preferredBarcodeItem(in hits: [BarcodeHit]) -> RecognitionItem? {
+        qrItems(from: hits).first ?? barcodeItems(from: hits).first
+    }
+
+    /// All text lines joined by newlines with their average confidence, nil when there is no text
+    static func combinedTextItem(_ textItems: [RecognitionItem]) -> RecognitionItem? {
+        guard !textItems.isEmpty else { return nil }
+        let combinedText = textItems.map { $0.payload }.joined(separator: "\n")
+        let avgConfidence = textItems.reduce(0.0) { $0 + $1.confidence } / Float(textItems.count)
+        return RecognitionItem(
+            type: .text,
+            payload: combinedText,
+            confidence: avgConfidence,
+            symbology: nil
+        )
     }
 
     /// Asynchronously runs unified recognition on a background queue.

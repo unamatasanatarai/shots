@@ -89,31 +89,62 @@ public final class CaptureService {
     /// Unlike capturing the full display and cropping, no full-display buffer is allocated or kept alive
     /// by the cropped image. Falls back to crop-from-full-display if the region capture fails.
     public func captureRegion(displayID: CGDirectDisplayID, selRect: NSRect, in viewSize: NSSize) -> CGImage? {
-        guard viewSize.width > 0 && viewSize.height > 0 && selRect.width > 0 && selRect.height > 0 else { return nil }
-        // Display space: points relative to the display, origin top-left
-        let displayRect = CGRect(
+        captureRegion(
+            selRect: selRect, in: viewSize,
+            captureRect: { CGDisplayCreateImage(displayID, rect: $0) },
+            captureDisplay: { CGDisplayCreateImage(displayID) }
+        )
+    }
+
+    /// Region capture with injected display grabbers: `captureRect` grabs a rect of the display (points,
+    /// origin top-left), `captureDisplay` the whole display (the fallback).
+    func captureRegion(
+        selRect: NSRect, in viewSize: NSSize,
+        captureRect: (CGRect) -> CGImage?, captureDisplay: () -> CGImage?
+    ) -> CGImage? {
+        guard let displayRect = Self.displayRect(for: selRect, in: viewSize) else { return nil }
+        // Whole points are captured; trackpad selections can be fractional, so the result is then cropped to
+        // the exact pixels the full-display crop would give (the crop only retains this small capture)
+        let pointRect = displayRect.integral
+        if let captured = captureRect(pointRect) {
+            return Self.crop(captured, capturedAt: pointRect, to: displayRect)
+        }
+        return captureDisplay().flatMap { cropImage($0, to: selRect, in: viewSize) }
+    }
+
+    /// The selection in display space (points relative to the display, origin top-left), clipped to the display
+    static func displayRect(for selRect: NSRect, in viewSize: NSSize) -> CGRect? {
+        guard hasArea(selRect, in: viewSize) else { return nil }
+        return nonEmpty(CGRect(
             x: selRect.minX,
             y: viewSize.height - selRect.maxY,
             width: selRect.width,
             height: selRect.height
-        ).intersection(CGRect(origin: .zero, size: viewSize))
-        guard !displayRect.isNull && displayRect.width > 0 && displayRect.height > 0 else { return nil }
-        // Whole points are captured; trackpad selections can be fractional, so the result is then cropped to
-        // the exact pixels the full-display crop would give (the crop only retains this small capture)
-        let pointRect = displayRect.integral
-        if let captured = CGDisplayCreateImage(displayID, rect: pointRect) {
-            guard pointRect != displayRect else { return captured }
-            let scaleX = CGFloat(captured.width) / pointRect.width
-            let scaleY = CGFloat(captured.height) / pointRect.height
-            let pixelRect = CGRect(
-                x: (displayRect.minX - pointRect.minX) * scaleX,
-                y: (displayRect.minY - pointRect.minY) * scaleY,
-                width: displayRect.width * scaleX,
-                height: displayRect.height * scaleY
-            )
-            return captured.cropping(to: pixelRect) ?? captured
-        }
-        return CGDisplayCreateImage(displayID).flatMap { cropImage($0, to: selRect, in: viewSize) }
+        ).intersection(CGRect(origin: .zero, size: viewSize)))
+    }
+
+    /// Both the view and the selection have a positive size
+    static func hasArea(_ selRect: NSRect, in viewSize: NSSize) -> Bool {
+        viewSize.width > 0 && viewSize.height > 0 && selRect.width > 0 && selRect.height > 0
+    }
+
+    /// The rect, or nil when it is null or empty
+    static func nonEmpty(_ rect: CGRect) -> CGRect? {
+        !rect.isNull && rect.width > 0 && rect.height > 0 ? rect : nil
+    }
+
+    /// Crops an image captured over the whole-point `pointRect` to the (possibly fractional) `displayRect`
+    static func crop(_ captured: CGImage, capturedAt pointRect: CGRect, to displayRect: CGRect) -> CGImage {
+        guard pointRect != displayRect else { return captured }
+        let scaleX = CGFloat(captured.width) / pointRect.width
+        let scaleY = CGFloat(captured.height) / pointRect.height
+        let pixelRect = CGRect(
+            x: (displayRect.minX - pointRect.minX) * scaleX,
+            y: (displayRect.minY - pointRect.minY) * scaleY,
+            width: displayRect.width * scaleX,
+            height: displayRect.height * scaleY
+        )
+        return captured.cropping(to: pixelRect) ?? captured
     }
 
     // MARK: - Window Capture
@@ -134,16 +165,33 @@ public final class CaptureService {
 
     /// Parses CGWindowListCopyWindowInfo output (kept separate so it can be tested with synthetic lists).
     static func windows(fromWindowList list: [[String: Any]], excludingPID ownPID: pid_t) -> [WindowInfo] {
-        list.compactMap { info in
-            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != ownPID,
-                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
-                  let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: dict),
-                  bounds.width >= 1, bounds.height >= 1 else { return nil }
-            return WindowInfo(id: id, bounds: bounds)
-        }
+        list.compactMap { windowInfo(from: $0, excludingPID: ownPID) }
+    }
+
+    /// One window list entry, or nil when it is not a capturable window
+    static func windowInfo(from info: [String: Any], excludingPID ownPID: pid_t) -> WindowInfo? {
+        guard isCapturableWindow(info, excludingPID: ownPID),
+              let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+              let bounds = windowBounds(in: info).flatMap(atLeastOnePoint) else { return nil }
+        return WindowInfo(id: id, bounds: bounds)
+    }
+
+    /// The rect, or nil when it is narrower or shorter than one point
+    static func atLeastOnePoint(_ rect: CGRect) -> CGRect? {
+        rect.width >= 1 && rect.height >= 1 ? rect : nil
+    }
+
+    /// A normal-layer, visible window of another process
+    static func isCapturableWindow(_ info: [String: Any], excludingPID ownPID: pid_t) -> Bool {
+        (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+            && (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != ownPID
+            && ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0
+    }
+
+    /// A window list entry's bounds (CG global space)
+    static func windowBounds(in info: [String: Any]) -> CGRect? {
+        guard let dict = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: dict)
     }
 
     /// Frontmost window containing a CG point in a front-to-back list.
@@ -154,33 +202,71 @@ public final class CaptureService {
     /// Captures a single window (even where other windows overlap it), without its shadow.
     /// Returns nil when the window no longer exists.
     public func captureWindow(_ windowID: CGWindowID) -> CGImage? {
-        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution]),
-              image.width > 1, image.height > 1 else { return nil }
+        Self.usableWindowImage(CGWindowListCreateImage(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution]))
+    }
+
+    /// The window image, or nil when it is missing or degenerate (1 px or less: the window is gone)
+    static func usableWindowImage(_ image: CGImage?) -> CGImage? {
+        guard let image = image, image.width > 1, image.height > 1 else { return nil }
         return image
     }
 
     /// Current bounds of a window in CG global space, or nil when it is gone.
     public func bounds(ofWindow windowID: CGWindowID) -> CGRect? {
-        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
-              let dict = list.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
-        return CGRect(dictionaryRepresentation: dict)
+        Self.firstWindowBounds(in: CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]])
+    }
+
+    /// Bounds of the first entry of a window list
+    static func firstWindowBounds(in list: [[String: Any]]?) -> CGRect? {
+        list?.first.flatMap(windowBounds(in:))
     }
 
     /// Captures a window and, if enabled, composites the cursor where it overlaps the window.
     public func captureWindowWithCursor(_ windowID: CGWindowID, includeCursor: Bool) -> CGImage? {
-        guard var image = captureWindow(windowID) else { return nil }
-        if includeCursor, let cgBounds = bounds(ofWindow: windowID) {
-            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-            // compositeCursor takes a screen plus a crop rect local to it (AppKit, origin bottom-left)
-            let center = CGPoint(x: cgBounds.midX, y: cgBounds.midY)
-            if let screen = screen(containingCGPoint: center) ?? NSScreen.main {
-                let appKitRect = NSRect(x: cgBounds.minX, y: primaryHeight - cgBounds.maxY,
-                                        width: cgBounds.width, height: cgBounds.height)
-                let local = appKitRect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
-                image = compositeCursor(on: image, screen: screen, cropRect: local) ?? image
-            }
-        }
-        return image
+        captureWindowWithCursor(
+            windowID, includeCursor: includeCursor,
+            capture: captureWindow(_:), windowBounds: bounds(ofWindow:),
+            composite: { self.cursorComposited(on: $0, windowBounds: $1) }
+        )
+    }
+
+    /// Same as above with injected window capture, bounds lookup and cursor compositing
+    func captureWindowWithCursor(
+        _ windowID: CGWindowID, includeCursor: Bool,
+        capture: (CGWindowID) -> CGImage?, windowBounds: (CGWindowID) -> CGRect?,
+        composite: (CGImage, CGRect) -> CGImage
+    ) -> CGImage? {
+        guard let image = capture(windowID) else { return nil }
+        guard includeCursor, let cgBounds = windowBounds(windowID) else { return image }
+        return composite(image, cgBounds)
+    }
+
+    /// Composites the cursor onto a window image whose window has `cgBounds` (CG global space)
+    func cursorComposited(
+        on image: CGImage, windowBounds cgBounds: CGRect,
+        mouseLocation: NSPoint = NSEvent.mouseLocation, cursor: NSCursor = NSCursor.current
+    ) -> CGImage {
+        let center = CGPoint(x: cgBounds.midX, y: cgBounds.midY)
+        guard let screen = screenOrMain(containingCGPoint: center) else { return image }
+        // compositeCursor takes a screen plus a crop rect local to it (AppKit, origin bottom-left)
+        let local = Self.screenLocalRect(ofCGRect: cgBounds, primaryHeight: Self.primaryScreenHeight, screenFrame: screen.frame)
+        return compositeCursor(on: image, screen: screen, cropRect: local, mouseLocation: mouseLocation, cursor: cursor) ?? image
+    }
+
+    /// The screen containing a CG point, else the main screen
+    func screenOrMain(containingCGPoint cgPoint: CGPoint) -> NSScreen? {
+        screen(containingCGPoint: cgPoint) ?? NSScreen.main
+    }
+
+    /// Height of the primary display (0 without screens)
+    static var primaryScreenHeight: CGFloat {
+        NSScreen.screens.first?.frame.height ?? 0
+    }
+
+    /// A CG global rect as an AppKit rect relative to a screen's origin
+    static func screenLocalRect(ofCGRect cgRect: CGRect, primaryHeight: CGFloat, screenFrame: NSRect) -> NSRect {
+        let appKitRect = NSRect(x: cgRect.minX, y: primaryHeight - cgRect.maxY, width: cgRect.width, height: cgRect.height)
+        return appKitRect.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY)
     }
 
     // MARK: - Area & Region Cropping
@@ -196,7 +282,7 @@ public final class CaptureService {
 
     /// Crops a full display CGImage to the selected screen region, handling Retina scale and coordinate flipping.
     public func cropImage(_ image: CGImage, to selRect: NSRect, in viewSize: NSSize) -> CGImage? {
-        guard viewSize.width > 0 && viewSize.height > 0 && selRect.width > 0 && selRect.height > 0 else { return nil }
+        guard Self.hasArea(selRect, in: viewSize) else { return nil }
 
         let scaleX = CGFloat(image.width) / viewSize.width
         let scaleY = CGFloat(image.height) / viewSize.height
@@ -208,10 +294,8 @@ public final class CaptureService {
 
         // Intersect with the image: clamping only the origin would keep the full width/height
         // and return pixels outside the selection
-        let cropRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
-            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-
-        guard !cropRect.isNull && cropRect.width > 0 && cropRect.height > 0 else { return nil }
+        guard let cropRect = Self.nonEmpty(CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
+            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))) else { return nil }
         return image.cropping(to: cropRect)
     }
 
@@ -225,13 +309,42 @@ public final class CaptureService {
         mouseLocation: NSPoint = NSEvent.mouseLocation,
         cursor: NSCursor = NSCursor.current
     ) -> CGImage? {
-        let effectiveCursor = (cursor.image.size.width <= 1 && cursor.image.size.height <= 1) ? NSCursor.arrow : cursor
-        guard effectiveCursor.image.size.width > 0 && effectiveCursor.image.size.height > 0 else {
+        guard let effectiveCursor = Self.drawableCursor(cursor) else {
             return baseImage
         }
 
-        let screenFrame = screen.frame
-        let targetLogicalRect = cropRect.map {
+        let targetLogicalRect = Self.targetLogicalRect(screenFrame: screen.frame, cropRect: cropRect)
+
+        // Check if cursor location is inside the captured rectangle
+        guard targetLogicalRect.contains(mouseLocation) else {
+            return baseImage
+        }
+
+        let cursorPixelRect = Self.cursorPixelRect(
+            mouseLocation: mouseLocation, targetLogicalRect: targetLogicalRect,
+            pixelSize: CGSize(width: baseImage.width, height: baseImage.height),
+            cursorSize: effectiveCursor.image.size, hotSpot: effectiveCursor.hotSpot
+        )
+        return Self.draw(effectiveCursor.image, in: cursorPixelRect, over: baseImage) ?? baseImage
+    }
+
+    /// The cursor to draw: an (almost) image-less cursor is replaced by the arrow; nil when nothing can be drawn
+    static func drawableCursor(_ cursor: NSCursor) -> NSCursor? {
+        let effective = isPlaceholderSize(cursor.image.size) ? NSCursor.arrow : cursor
+        return hasPositiveSize(effective.image.size) ? effective : nil
+    }
+
+    static func isPlaceholderSize(_ size: NSSize) -> Bool {
+        size.width <= 1 && size.height <= 1
+    }
+
+    static func hasPositiveSize(_ size: NSSize) -> Bool {
+        size.width > 0 && size.height > 0
+    }
+
+    /// The captured rectangle in global AppKit coordinates: the crop rect (local to the screen) or the whole screen
+    static func targetLogicalRect(screenFrame: NSRect, cropRect: NSRect?) -> NSRect {
+        cropRect.map {
             NSRect(
                 x: screenFrame.origin.x + $0.origin.x,
                 y: screenFrame.origin.y + $0.origin.y,
@@ -239,16 +352,38 @@ public final class CaptureService {
                 height: $0.height
             )
         } ?? screenFrame
+    }
 
-        // Check if cursor location is inside the captured rectangle
-        guard targetLogicalRect.contains(mouseLocation) else {
-            return baseImage
-        }
+    /// Where the cursor image lands in the captured image's pixels (origin bottom-left)
+    static func cursorPixelRect(
+        mouseLocation: NSPoint, targetLogicalRect: NSRect, pixelSize: CGSize, cursorSize: NSSize, hotSpot: NSPoint
+    ) -> CGRect {
+        // Compute cursor position in target pixel coordinates
+        let scaleX = pixelSize.width / targetLogicalRect.width
+        let scaleY = pixelSize.height / targetLogicalRect.height
 
+        // Logical position relative to bottom-left of targetLogicalRect
+        let cursorLogicalX = (mouseLocation.x - targetLogicalRect.origin.x) - hotSpot.x
+        let cursorLogicalY = (mouseLocation.y - targetLogicalRect.origin.y) - (cursorSize.height - hotSpot.y)
+
+        return CGRect(
+            x: cursorLogicalX * scaleX,
+            y: cursorLogicalY * scaleY,
+            width: cursorSize.width * scaleX,
+            height: cursorSize.height * scaleY
+        )
+    }
+
+    /// The capture's colour space when it is RGB, else sRGB
+    static func rgbColorSpace(of image: CGImage) -> CGColorSpace {
+        image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CaptureService.colorSpaceSRGB
+    }
+
+    /// Draws the base image and the cursor image over it; nil when no bitmap context could be made
+    private static func draw(_ cursorImage: NSImage, in cursorPixelRect: CGRect, over baseImage: CGImage) -> CGImage? {
         let width = baseImage.width
         let height = baseImage.height
         // Keep the capture's color space and native BGRA layout: drawing the base is then a plain copy
-        let colorSpace = baseImage.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CaptureService.colorSpaceSRGB
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
         guard let context = CGContext(
@@ -257,37 +392,19 @@ public final class CaptureService {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: rgbColorSpace(of: baseImage),
             bitmapInfo: bitmapInfo
         ) else {
-            return baseImage
+            return nil
         }
 
         // Draw the base image
         context.draw(baseImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // Compute cursor position in target pixel coordinates
-        let scaleX = CGFloat(width) / targetLogicalRect.width
-        let scaleY = CGFloat(height) / targetLogicalRect.height
-
-        let cursorImage = effectiveCursor.image
-        let hotSpot = effectiveCursor.hotSpot
-
-        // Logical position relative to bottom-left of targetLogicalRect
-        let cursorLogicalX = (mouseLocation.x - targetLogicalRect.origin.x) - hotSpot.x
-        let cursorLogicalY = (mouseLocation.y - targetLogicalRect.origin.y) - (cursorImage.size.height - hotSpot.y)
-
-        let cursorPixelRect = CGRect(
-            x: cursorLogicalX * scaleX,
-            y: cursorLogicalY * scaleY,
-            width: cursorImage.size.width * scaleX,
-            height: cursorImage.size.height * scaleY
-        )
-
         if let cursorCGImage = cursorImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             context.draw(cursorCGImage, in: cursorPixelRect)
         }
 
-        return context.makeImage() ?? baseImage
+        return context.makeImage()
     }
 }
