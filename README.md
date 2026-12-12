@@ -183,7 +183,7 @@ make test-shots
 make test-impact
 ```
 
-**CRAP risk gate.** `make crap` builds both suites with coverage instrumentation, scores every function, method and closure with CRAP = complexity² × (1 − coverage)³ + complexity, and fails when a function over the threshold (6) is new or scores worse than in `tools/crap/baseline.json`. Reports land in `build/crap/report.{json,html}`; `make crap-baseline` accepts the current scores.
+**CRAP risk gate.** `make crap` builds both suites with coverage instrumentation, scores every function, method and closure with CRAP = complexity² × (1 − coverage)³ + complexity, and fails when a function over the threshold (4) is new or scores worse than in `tools/crap/baseline.json`. Reports land in `build/crap/report.{json,html}`; `make crap-baseline` accepts the current scores.
 
 **Verified Test Coverage (99 Tests Passing):**
 - **Stress & Throughput**: Concurrent 8K UHD encoding benchmarks, 50 concurrent same-second disk writes without collision, sub-150ms indexing of 1,000-file directories, and 60-frame continuous stitching clamped at 20,000px.

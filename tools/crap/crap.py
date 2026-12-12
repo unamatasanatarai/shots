@@ -28,7 +28,7 @@ import os
 import subprocess
 import sys
 
-THRESHOLD = 6.0
+THRESHOLD = 4.0
 
 # llvm-cov region array: [line_start, col_start, line_end, col_end, count, file_id, expanded_file_id, kind]
 REGION_CODE = 0

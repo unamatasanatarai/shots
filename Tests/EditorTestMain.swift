@@ -32,6 +32,7 @@ struct EditorTestMain {
         WindowTests.run(testRunner: runTest)
         LayerTests.run(testRunner: runTest)
         DocumentTests.run(testRunner: runTest)
+        ToolbarTests.run(testRunner: runTest)
 
         let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
 
