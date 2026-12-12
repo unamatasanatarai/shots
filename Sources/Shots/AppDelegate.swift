@@ -43,15 +43,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController = StatusBarController()
 
         // Handle CLI or initial arguments
-        if let impactIdx = CommandLine.arguments.firstIndex(of: "--impact"),
-           impactIdx + 1 < CommandLine.arguments.count {
-            let path = CommandLine.arguments[impactIdx + 1]
+        if let path = Self.impactPathArgument(in: CommandLine.arguments) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 ImpactLauncher.shared.openImageFile(url: URL(fileURLWithPath: path))
             }
         }
 
         NSLog("Shots app initialized successfully. Global hotkey active: %@", AppSettings.shared.hotkeyDisplayString)
+    }
+
+    /// The path following `--impact` on the command line, if any
+    static func impactPathArgument(in arguments: [String]) -> String? {
+        guard let impactIdx = arguments.firstIndex(of: "--impact"), impactIdx + 1 < arguments.count else {
+            return nil
+        }
+        return arguments[impactIdx + 1]
     }
 
     public func application(_ application: NSApplication, openFile filename: String) -> Bool {

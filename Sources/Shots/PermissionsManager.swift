@@ -18,6 +18,30 @@ public final class PermissionsManager {
 
     private var isAlertShowing: Bool = false
 
+    /// The system calls behind the permission prompts, System Settings links and the modal alert
+    struct SystemActions {
+        var requestScreenRecording: () -> Void
+        var requestAccessibility: () -> Void
+        var openURL: (URL) -> Void
+        var runAlert: (NSAlert) -> NSApplication.ModalResponse
+
+        static let live = SystemActions(
+            requestScreenRecording: { _ = CGRequestScreenCaptureAccess() },
+            requestAccessibility: {
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            },
+            openURL: { _ = NSWorkspace.shared.open($0) },
+            runAlert: { alert in
+                NSApp.activate(ignoringOtherApps: true)
+                return alert.runModal()
+            }
+        )
+    }
+
+    /// Test hook: replaces the system calls (prompts, opening System Settings, the modal alert loop)
+    var systemActions = SystemActions.live
+
     public init() {
         // Automatically suppress modal alerts in test runner environments
         if ProcessInfo.processInfo.processName.contains("RunSwiftTests") ||
@@ -76,24 +100,23 @@ public final class PermissionsManager {
 
     /// Triggers macOS system prompt for Screen Recording access
     public func requestScreenRecordingAccess() {
-        _ = CGRequestScreenCaptureAccess()
+        systemActions.requestScreenRecording()
     }
 
     /// Triggers macOS system prompt for Accessibility access
     public func requestAccessibilityAccess() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        systemActions.requestAccessibility()
     }
 
     public func openScreenRecordingSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
+            systemActions.openURL(url)
         }
     }
 
     public func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+            systemActions.openURL(url)
         }
     }
 
@@ -126,33 +149,30 @@ public final class PermissionsManager {
               toolName, isScreenRecordingGranted ? 1 : 0, isAccessibilityGranted ? 1 : 0)
 
         if showAlerts {
-            if Thread.isMainThread {
-                presentPermissionsAlert(for: toolName)
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.presentPermissionsAlert(for: toolName)
-                }
-            }
+            schedulePermissionsAlert(for: toolName)
         }
 
         return false
     }
 
-    public func presentPermissionsAlert(for toolName: String) {
-        guard !isAlertShowing else { return }
-        isAlertShowing = true
-        defer { isAlertShowing = false }
+    /// Presents the alert now on the main thread, or hops there first
+    private func schedulePermissionsAlert(for toolName: String) {
+        if Thread.isMainThread {
+            presentPermissionsAlert(for: toolName)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.presentPermissionsAlert(for: toolName)
+            }
+        }
+    }
 
-        NSApp.activate(ignoringOtherApps: true)
+    /// Body of the permissions alert: the status of each permission, plus the relaunch hint when
+    /// Screen Recording is missing
+    static func permissionsAlertText(toolName: String, screenRecordingGranted: Bool, accessibilityGranted: Bool) -> String {
+        let screenStatus = screenRecordingGranted ? "Granted ✅" : "Missing ❌"
+        let axStatus = accessibilityGranted ? "Granted ✅" : "Missing ❌"
 
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Permissions Required"
-
-        let screenStatus = isScreenRecordingGranted ? "Granted ✅" : "Missing ❌"
-        let axStatus = isAccessibilityGranted ? "Granted ✅" : "Missing ❌"
-
-        alert.informativeText = """
+        var text = """
         To use \(toolName), Shots requires both Screen Recording and Accessibility permissions:
 
         • Screen Recording: \(screenStatus)
@@ -162,10 +182,27 @@ public final class PermissionsManager {
         """
         // macOS applies a new Screen Recording grant only when the app starts again: a running Shots keeps
         // reporting "missing" until it is relaunched
-        let screenRecordingMissing = !isScreenRecordingGranted
-        if screenRecordingMissing {
-            alert.informativeText += "\n\nAlready turned on Screen Recording for Shots? macOS applies it only after Shots restarts: click Relaunch Shots."
+        if !screenRecordingGranted {
+            text += "\n\nAlready turned on Screen Recording for Shots? macOS applies it only after Shots restarts: click Relaunch Shots."
         }
+        return text
+    }
+
+    public func presentPermissionsAlert(for toolName: String) {
+        guard !isAlertShowing else { return }
+        isAlertShowing = true
+        defer { isAlertShowing = false }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Permissions Required"
+
+        let screenRecordingMissing = !isScreenRecordingGranted
+        alert.informativeText = Self.permissionsAlertText(
+            toolName: toolName,
+            screenRecordingGranted: !screenRecordingMissing,
+            accessibilityGranted: isAccessibilityGranted
+        )
 
         var actions: [() -> Void] = []
         func button(_ title: String, _ action: @escaping () -> Void) {
@@ -180,7 +217,7 @@ public final class PermissionsManager {
         button("Cancel") {}
 
         // Button responses are .alertFirstButtonReturn (1000), 1001, ... in the order added
-        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let index = systemActions.runAlert(alert).rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         if actions.indices.contains(index) {
             actions[index]()
         }

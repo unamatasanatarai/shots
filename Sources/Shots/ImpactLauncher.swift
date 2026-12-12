@@ -14,41 +14,43 @@ public final class ImpactLauncher {
     private var cachedImpactAppURL: URL?
 
     private func findImpactAppURL() -> URL? {
-        if let cached = cachedImpactAppURL, FileManager.default.fileExists(atPath: cached.path) {
-            return cached
-        }
-        let candidateName = "Impact.app"
+        let found = Self.locateImpactApp(
+            cached: cachedImpactAppURL,
+            bundleURL: Bundle.main.bundleURL,
+            homeURL: FileManager.default.homeDirectoryForCurrentUser,
+            exists: { FileManager.default.fileExists(atPath: $0.path) },
+            launchServicesURL: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.unamatasanatarai.Impact") }
+        )
+        cachedImpactAppURL = found
+        return found
+    }
 
-        // 1. Check side-by-side in same directory as Shots.app (e.g. /Applications or build/)
-        if let bundleURL = Bundle.main.bundleURL as URL? {
-            let sibling = bundleURL.deletingLastPathComponent().appendingPathComponent(candidateName)
-            if FileManager.default.fileExists(atPath: sibling.path) {
-                cachedImpactAppURL = sibling
-                return sibling
-            }
-        }
+    static let impactAppName = "Impact.app"
 
-        // 2. Check /Applications and ~/Applications before asking LaunchServices: any bundle anywhere on
-        // disk can claim Impact's bundle ID, and whichever LaunchServices picks receives every screenshot
-        let systemApp = URL(fileURLWithPath: "/Applications/\(candidateName)")
-        if FileManager.default.fileExists(atPath: systemApp.path) {
-            cachedImpactAppURL = systemApp
-            return systemApp
+    /// Search order: the cached location, side-by-side with Shots.app (e.g. /Applications or build/),
+    /// /Applications, ~/Applications. These come before LaunchServices: any bundle anywhere on disk can claim
+    /// Impact's bundle ID, and whichever LaunchServices picks receives every screenshot. LaunchServices is
+    /// the last resort, accepted only for a bundle actually named Impact.app
+    static func locateImpactApp(
+        cached: URL?,
+        bundleURL: URL,
+        homeURL: URL,
+        exists: (URL) -> Bool,
+        launchServicesURL: () -> URL?
+    ) -> URL? {
+        let candidates: [URL] = [
+            cached,
+            bundleURL.deletingLastPathComponent().appendingPathComponent(impactAppName),
+            URL(fileURLWithPath: "/Applications/\(impactAppName)"),
+            homeURL.appendingPathComponent("Applications/\(impactAppName)")
+        ].compactMap { $0 }
+        if let found = candidates.first(where: exists) {
+            return found
         }
-        let userApp = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/\(candidateName)")
-        if FileManager.default.fileExists(atPath: userApp.path) {
-            cachedImpactAppURL = userApp
-            return userApp
+        guard let appURL = launchServicesURL(), appURL.lastPathComponent == impactAppName else {
+            return nil
         }
-
-        // 3. Last resort: LaunchServices, accepted only for a bundle actually named Impact.app
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.unamatasanatarai.Impact"),
-           appURL.lastPathComponent == candidateName {
-            cachedImpactAppURL = appURL
-            return appURL
-        }
-
-        return nil
+        return appURL
     }
 
     /// Temporary hand-off files older than this are deleted when a new one is written
@@ -99,16 +101,21 @@ public final class ImpactLauncher {
             options: [.skipsHiddenFiles]
         ) else { return 0 }
         var removed = 0
-        for url in entries {
-            let name = url.lastPathComponent
-            guard name.hasPrefix(tempCapturePrefix), url.pathExtension.lowercased() == "png" else { continue }
-            guard let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                  now.timeIntervalSince(modified) > maxAge else { continue }
+        for url in entries where isStaleTempCapture(url, maxAge: maxAge, now: now) {
             if (try? fm.removeItem(at: url)) != nil {
                 removed += 1
             }
         }
         return removed
+    }
+
+    /// A capture_*.png hand-off file last modified more than `maxAge` before `now`
+    static func isStaleTempCapture(_ url: URL, maxAge: TimeInterval, now: Date) -> Bool {
+        guard url.lastPathComponent.hasPrefix(tempCapturePrefix), url.pathExtension.lowercased() == "png",
+              let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else {
+            return false
+        }
+        return now.timeIntervalSince(modified) > maxAge
     }
 
     public func openImageFile(url: URL) {

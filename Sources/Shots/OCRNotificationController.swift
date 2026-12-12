@@ -117,11 +117,14 @@ public final class OCRNotificationController {
             context.duration = 0.35
             p.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
-            guard let self = self, let activePanel = self.panel else { return }
-            if activePanel.alphaValue == 0.0 {
-                activePanel.orderOut(nil)
-            }
+            Self.orderOutIfFaded(self?.panel)
         })
+    }
+
+    /// Hides the panel once its fade-out has finished (a new toast shown meanwhile raised its alpha again)
+    static func orderOutIfFaded(_ panel: NSPanel?) {
+        guard let activePanel = panel, activePanel.alphaValue == 0.0 else { return }
+        activePanel.orderOut(nil)
     }
 
     // MARK: - Helpers
@@ -134,19 +137,25 @@ public final class OCRNotificationController {
         return NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
     }
 
-    private static let cachedAppLogo: NSImage? = {
-        if let appIcon = NSApp.applicationIconImage, appIcon.isValid {
-            return appIcon
-        }
-        if let icon = NSImage(named: "AppIcon"), icon.isValid {
-            return icon
-        }
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png") ??
-                     Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
-            return NSImage(contentsOf: url)
+    private static let cachedAppLogo: NSImage? =
+        firstValidImage([{ NSApp.applicationIconImage }, { NSImage(named: "AppIcon") }])
+        ?? bundledAppIcon { Bundle.main.url(forResource: "AppIcon", withExtension: $0) }
+
+    /// The first image produced by `providers` that is valid; later providers are not called
+    static func firstValidImage(_ providers: [() -> NSImage?]) -> NSImage? {
+        for provider in providers {
+            if let image = provider(), image.isValid {
+                return image
+            }
         }
         return nil
-    }()
+    }
+
+    /// The bundled AppIcon.png (or AppIcon.icns), located by `urlForExtension`
+    static func bundledAppIcon(urlForExtension: (String) -> URL?) -> NSImage? {
+        guard let url = urlForExtension("png") ?? urlForExtension("icns") else { return nil }
+        return NSImage(contentsOf: url)
+    }
 
     private func resolveAppLogo() -> NSImage? {
         return Self.cachedAppLogo

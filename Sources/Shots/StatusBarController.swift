@@ -76,157 +76,76 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.delegate = self
 
         // 0. Permission Warning Banner (hidden when both permissions are granted)
-        permissionWarningMenuItem = NSMenuItem(
-            title: "⚠️ Permissions Required",
-            action: #selector(openPermissionsAction),
-            keyEquivalent: ""
-        )
-        permissionWarningMenuItem.target = self
+        permissionWarningMenuItem = makeMenuItem("⚠️ Permissions Required", action: #selector(openPermissionsAction), symbol: "exclamationmark.triangle")
         permissionWarningMenuItem.isHidden = true
-        if let icon = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil) {
-            icon.isTemplate = true
-            permissionWarningMenuItem.image = icon
-        }
         menu.addItem(permissionWarningMenuItem)
 
         // 1. Capture Region
-        captureRegionMenuItem = NSMenuItem(
-            title: "Capture Region",
-            action: #selector(captureRegionAction),
-            keyEquivalent: ""
-        )
-        captureRegionMenuItem.target = self
-        if let icon = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: nil) {
-            icon.isTemplate = true
-            captureRegionMenuItem.image = icon
-        }
+        captureRegionMenuItem = makeMenuItem("Capture Region", action: #selector(captureRegionAction), symbol: "viewfinder")
         menu.addItem(captureRegionMenuItem)
 
         // 2. Repeat Previous Screenshot
-        repeatScreenshotMenuItem = NSMenuItem(
-            title: "Repeat Previous Screenshot",
-            action: #selector(repeatScreenshotAction),
-            keyEquivalent: ""
-        )
-        repeatScreenshotMenuItem.target = self
-        if let repeatIcon = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil) {
-            repeatIcon.isTemplate = true
-            repeatScreenshotMenuItem.image = repeatIcon
-        }
+        repeatScreenshotMenuItem = makeMenuItem("Repeat Previous Screenshot", action: #selector(repeatScreenshotAction), symbol: "arrow.counterclockwise")
         menu.addItem(repeatScreenshotMenuItem)
 
         // 3. Capture Fullscreen
-        captureFullscreenMenuItem = NSMenuItem(
-            title: "Capture Fullscreen",
-            action: #selector(captureFullscreenAction),
-            keyEquivalent: ""
-        )
-        captureFullscreenMenuItem.target = self
-        if let icon = NSImage(systemSymbolName: "display", accessibilityDescription: nil) {
-            icon.isTemplate = true
-            captureFullscreenMenuItem.image = icon
-        }
+        captureFullscreenMenuItem = makeMenuItem("Capture Fullscreen", action: #selector(captureFullscreenAction), symbol: "display")
         menu.addItem(captureFullscreenMenuItem)
 
         // 4. OCR Recognition
-        ocrRecognitionMenuItem = NSMenuItem(
-            title: "OCR Recognition",
-            action: #selector(ocrRecognitionAction),
-            keyEquivalent: ""
-        )
-        ocrRecognitionMenuItem.target = self
-        if let textIcon = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil) {
-            textIcon.isTemplate = true
-            ocrRecognitionMenuItem.image = textIcon
-        }
+        ocrRecognitionMenuItem = makeMenuItem("OCR Recognition", action: #selector(ocrRecognitionAction), symbol: "text.viewfinder")
         menu.addItem(ocrRecognitionMenuItem)
 
         // 5. Scrolling Capture
-        scrollingCaptureMenuItem = NSMenuItem(
-            title: "Scrolling Capture",
-            action: #selector(scrollingCaptureAction),
-            keyEquivalent: ""
-        )
-        scrollingCaptureMenuItem.target = self
-        if let scrollIcon = NSImage(systemSymbolName: "arrow.up.and.down.square", accessibilityDescription: nil) {
-            scrollIcon.isTemplate = true
-            scrollingCaptureMenuItem.image = scrollIcon
-        }
+        scrollingCaptureMenuItem = makeMenuItem("Scrolling Capture", action: #selector(scrollingCaptureAction), symbol: "arrow.up.and.down.square")
         menu.addItem(scrollingCaptureMenuItem)
 
         // 6. Recent Screenshots (Clicking opens folder; hovering reveals recent items submenu)
-        recentScreenshotsMenuItem = NSMenuItem(
-            title: "Recent Screenshots",
-            action: #selector(openFolderAction),
-            keyEquivalent: ""
-        )
-        recentScreenshotsMenuItem.target = self
-        if let clockIcon = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil) {
-            clockIcon.isTemplate = true
-            recentScreenshotsMenuItem.image = clockIcon
-        }
-        let recentMenu = NSMenu()
-        recentScreenshotsMenuItem.submenu = recentMenu
+        recentScreenshotsMenuItem = makeMenuItem("Recent Screenshots", action: #selector(openFolderAction), symbol: "clock.arrow.circlepath")
+        recentScreenshotsMenuItem.submenu = NSMenu()
         menu.addItem(recentScreenshotsMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
         // 7. Screen Ruler
-        screenRulerMenuItem = NSMenuItem(
-            title: "Screen Ruler",
-            action: #selector(screenRulerAction),
-            keyEquivalent: ""
-        )
-        screenRulerMenuItem.target = self
-        if let rulerIcon = NSImage(systemSymbolName: "ruler", accessibilityDescription: nil) {
-            rulerIcon.isTemplate = true
-            screenRulerMenuItem.image = rulerIcon
-        }
+        screenRulerMenuItem = makeMenuItem("Screen Ruler", action: #selector(screenRulerAction), symbol: "ruler")
         menu.addItem(screenRulerMenuItem)
 
         // 8. Color Picker
-        colorPickerMenuItem = NSMenuItem(
-            title: "Color Picker",
-            action: #selector(colorPickerAction),
-            keyEquivalent: ""
-        )
-        colorPickerMenuItem.target = self
-        if let pickerIcon = NSImage(systemSymbolName: "eyedropper", accessibilityDescription: nil) {
-            pickerIcon.isTemplate = true
-            colorPickerMenuItem.image = pickerIcon
-        }
+        colorPickerMenuItem = makeMenuItem("Color Picker", action: #selector(colorPickerAction), symbol: "eyedropper")
         menu.addItem(colorPickerMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
         // 9. Preferences
-        let prefsItem = NSMenuItem(
-            title: "Preferences & Hotkeys...",
-            action: #selector(openPreferencesAction),
-            keyEquivalent: ","
-        )
+        let prefsItem = makeMenuItem("Preferences & Hotkeys...", action: #selector(openPreferencesAction), symbol: "gearshape", keyEquivalent: ",")
         prefsItem.keyEquivalentModifierMask = [.command]
-        prefsItem.target = self
-        if let gearIcon = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
-            gearIcon.isTemplate = true
-            prefsItem.image = gearIcon
-        }
         menu.addItem(prefsItem)
         menu.addItem(NSMenuItem.separator())
 
         // 10. Quit Shots
-        let quitItem = NSMenuItem(
-            title: "Quit Shots",
-            action: #selector(quitAction),
-            keyEquivalent: "q"
-        )
+        let quitItem = makeMenuItem("Quit Shots", action: #selector(quitAction), symbol: nil, keyEquivalent: "q")
         quitItem.keyEquivalentModifierMask = [.command]
-        quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
         updateMenuItemsState()
         updateRecentScreenshotsMenu()
+    }
+
+    /// A menu item targeting this controller, with an optional SF Symbol template icon
+    private func makeMenuItem(_ title: String, action: Selector, symbol: String?, keyEquivalent: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        item.target = self
+        item.image = symbol.flatMap(Self.templateSymbol)
+        return item
+    }
+
+    /// An SF Symbol as a template image (nil when the symbol does not exist on this system)
+    static func templateSymbol(_ name: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        image?.isTemplate = true
+        return image
     }
 
     // MARK: - Menu Delegate
@@ -245,9 +164,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     /// Main thread only. A scan already running when the menu opens again is not duplicated; the newest
     /// request's result is the one that lands in the menu (a slower older scan cannot overwrite it).
-    private var historyScanGeneration = 0
-    private var isHistoryScanRunning = false
-    private var historyScanPending = false
+    private(set) var historyScanGeneration = 0
+    private(set) var isHistoryScanRunning = false
+    var historyScanPending = false
 
     private func refreshRecentScreenshotsInBackground() {
         historyScanGeneration += 1
@@ -260,16 +179,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let fresh = ScreenshotHistoryService.shared.fetchRecentScreenshots()
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.isHistoryScanRunning = false
-                if generation == self.historyScanGeneration {
-                    self.updateRecentScreenshotsMenu(using: fresh)
-                }
-                if self.historyScanPending {
-                    self.historyScanPending = false
-                    self.refreshRecentScreenshotsInBackground()
-                }
+                self?.finishHistoryScan(generation: generation, items: fresh)
             }
+        }
+    }
+
+    /// Main thread: lands a finished scan in the menu unless a newer one was requested meanwhile,
+    /// then starts the scan that was requested while this one ran
+    func finishHistoryScan(generation: Int, items: [ScreenshotHistoryItem]) {
+        isHistoryScanRunning = false
+        if generation == historyScanGeneration {
+            updateRecentScreenshotsMenu(using: items)
+        }
+        if historyScanPending {
+            historyScanPending = false
+            refreshRecentScreenshotsInBackground()
         }
     }
 
@@ -305,16 +229,20 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             permissionWarningMenuItem.title = "⚠️ Permissions Required (\(missing))"
         }
 
-        if let button = statusItem.button {
-            if !hasPermissions {
-                button.toolTip = "Shots — Permissions Required (Screen Recording & Accessibility)"
-            } else {
-                let areaShortcut = settings.areaShortcutDisplayString
-                button.toolTip = (showShortcuts && areaShortcut != "None")
-                    ? "Shots — Click for options or press \(areaShortcut)"
-                    : "Shots — Click for options"
-            }
+        statusItem.button?.toolTip = Self.statusToolTip(
+            hasPermissions: hasPermissions,
+            showShortcuts: showShortcuts,
+            areaShortcut: settings.areaShortcutDisplayString
+        )
+    }
+
+    static func statusToolTip(hasPermissions: Bool, showShortcuts: Bool, areaShortcut: String) -> String {
+        if !hasPermissions {
+            return "Shots — Permissions Required (Screen Recording & Accessibility)"
         }
+        return (showShortcuts && areaShortcut != "None")
+            ? "Shots — Click for options or press \(areaShortcut)"
+            : "Shots — Click for options"
     }
 
     private func updateRecentScreenshotsMenu(using items: [ScreenshotHistoryItem]? = nil) {
@@ -330,77 +258,35 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             recentScreenshotsMenuItem.title = "Recent Screenshots (\(recents.count))"
             for item in recents {
-                let menuItem = NSMenuItem(
-                    title: item.filename,
-                    action: #selector(recentScreenshotSelected(_:)),
-                    keyEquivalent: ""
-                )
-                menuItem.target = self
-                menuItem.representedObject = item.fileURL
-                menuItem.toolTip = "Reveal \(item.filename) in Finder or choose action"
-                if let thumb = item.thumbnail {
-                    menuItem.image = thumb
-                } else if let fallback = Self.photoIcon {
-                    menuItem.image = fallback
-                }
-
-                // Submenu for explicit actions: Open in Impact, Reveal in Finder and Copy to Clipboard
-                let actionSubmenu = NSMenu()
-
-                let openInImpactSubItem = NSMenuItem(
-                    title: "Open in Impact",
-                    action: #selector(openRecentInImpactAction(_:)),
-                    keyEquivalent: ""
-                )
-                openInImpactSubItem.target = self
-                openInImpactSubItem.representedObject = item.fileURL
-                if let editIcon = Self.editIcon {
-                    openInImpactSubItem.image = editIcon
-                }
-                actionSubmenu.addItem(openInImpactSubItem)
-
-                let revealSubItem = NSMenuItem(
-                    title: "Reveal in Finder",
-                    action: #selector(revealRecentScreenshotAction(_:)),
-                    keyEquivalent: ""
-                )
-                revealSubItem.target = self
-                revealSubItem.representedObject = item.fileURL
-                if let revealIcon = Self.revealIcon {
-                    revealSubItem.image = revealIcon
-                }
-                actionSubmenu.addItem(revealSubItem)
-
-                let copySubItem = NSMenuItem(
-                    title: "Copy to Clipboard",
-                    action: #selector(copyRecentScreenshotAction(_:)),
-                    keyEquivalent: ""
-                )
-                copySubItem.target = self
-                copySubItem.representedObject = item.fileURL
-                if let copyIcon = Self.copyIcon {
-                    copySubItem.image = copyIcon
-                }
-                actionSubmenu.addItem(copySubItem)
-
-                menuItem.submenu = actionSubmenu
-                recentMenu.addItem(menuItem)
+                recentMenu.addItem(makeRecentScreenshotItem(for: item))
             }
         }
 
         // Explicit "Open Screenshots Folder" menu item
         recentMenu.addItem(NSMenuItem.separator())
-        let openFolderItem = NSMenuItem(
-            title: "Open Screenshots Folder",
-            action: #selector(openFolderAction),
-            keyEquivalent: ""
-        )
-        openFolderItem.target = self
-        if let folderIcon = NSImage(systemSymbolName: "folder", accessibilityDescription: nil) {
-            folderIcon.isTemplate = true
-            openFolderItem.image = folderIcon
-        }
-        recentMenu.addItem(openFolderItem)
+        recentMenu.addItem(makeMenuItem("Open Screenshots Folder", action: #selector(openFolderAction), symbol: "folder"))
+    }
+
+    /// One recent screenshot: clicking reveals it; its submenu offers Open in Impact, Reveal in Finder
+    /// and Copy to Clipboard
+    private func makeRecentScreenshotItem(for item: ScreenshotHistoryItem) -> NSMenuItem {
+        let menuItem = makeRecentFileItem(item.filename, action: #selector(recentScreenshotSelected(_:)), fileURL: item.fileURL, icon: item.thumbnail ?? Self.photoIcon)
+        menuItem.toolTip = "Reveal \(item.filename) in Finder or choose action"
+
+        let actionSubmenu = NSMenu()
+        actionSubmenu.addItem(makeRecentFileItem("Open in Impact", action: #selector(openRecentInImpactAction(_:)), fileURL: item.fileURL, icon: Self.editIcon))
+        actionSubmenu.addItem(makeRecentFileItem("Reveal in Finder", action: #selector(revealRecentScreenshotAction(_:)), fileURL: item.fileURL, icon: Self.revealIcon))
+        actionSubmenu.addItem(makeRecentFileItem("Copy to Clipboard", action: #selector(copyRecentScreenshotAction(_:)), fileURL: item.fileURL, icon: Self.copyIcon))
+        menuItem.submenu = actionSubmenu
+        return menuItem
+    }
+
+    private func makeRecentFileItem(_ title: String, action: Selector, fileURL: URL, icon: NSImage?) -> NSMenuItem {
+        let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        menuItem.target = self
+        menuItem.representedObject = fileURL
+        menuItem.image = icon
+        return menuItem
     }
 
     @objc public func recentScreenshotSelected(_ sender: NSMenuItem) {
