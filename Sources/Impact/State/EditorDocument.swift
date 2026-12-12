@@ -200,15 +200,19 @@ public final class EditorDocument {
         saveSnapshot()
         isModified = true
         for id in selectedLayerIDs {
-            // Delete on a spotlight with several rectangles takes only its selected one
-            if let spotlight = spotlightWithSeveralRects(id: id), removeSelectedRect(of: spotlight) { continue }
-            layers.removeAll { $0.id == id }
+            removeSelection(id)
         }
         // When the last spotlight rectangle is removed, the overlay disappears
         cleanupEmptySpotlight()
         selectedLayerIDs.removeAll()
         computeElasticBounds()
         onNeedsDisplay?()
+    }
+
+    /// Delete on a spotlight with several rectangles takes only its selected one; other layers go whole
+    private func removeSelection(_ id: UUID) {
+        if let spotlight = spotlightWithSeveralRects(id: id), removeSelectedRect(of: spotlight) { return }
+        layers.removeAll { $0.id == id }
     }
 
     /// The spotlight overlay with this id when it has more than one rectangle
@@ -368,10 +372,16 @@ public final class EditorDocument {
     private func liftAboveExistingVectors(_ copies: [AnnotationLayer]) {
         let vectorCopies = copies.filter { !($0 is FilterLayer) }
         let topZ = layers.filter { !($0 is FilterLayer) }.map { $0.zIndex }.max() ?? 0
-        guard let lowestCopyZ = vectorCopies.map({ $0.zIndex }).min(), lowestCopyZ < topZ else { return }
+        let lift = Self.zLift(for: vectorCopies, toReach: topZ)
         for copy in vectorCopies {
-            copy.zIndex += topZ - lowestCopyZ
+            copy.zIndex += lift
         }
+    }
+
+    /// How far to raise `copies` so the lowest one sits at `topZ`; 0 when they are already that high
+    static func zLift(for copies: [AnnotationLayer], toReach topZ: Int) -> Int {
+        guard let lowestCopyZ = copies.map({ $0.zIndex }).min(), lowestCopyZ < topZ else { return 0 }
+        return topZ - lowestCopyZ
     }
 
     /// Counters continue after the highest one on this canvas, numbered in their original order
@@ -392,6 +402,11 @@ public final class EditorDocument {
             layers.append(copy)
             return copy.id
         }
+        return insertFilterCopy(filter, spotlightAt: index)
+    }
+
+    /// A blur copy goes just under the spotlight overlay at `index`; spotlight rectangles join that overlay
+    private func insertFilterCopy(_ filter: FilterLayer, spotlightAt index: Int) -> UUID {
         guard filter.filterMode == .spotlight, let existing = layers[index] as? FilterLayer else {
             layers.insert(filter, at: index)
             return filter.id
@@ -485,9 +500,13 @@ public final class EditorDocument {
     public func normalizedCropRect(_ rect: CGRect) -> CGRect? {
         let clipped = rect.standardized.intersection(activeCanvasBounds)
         guard !clipped.isNull else { return nil }
+        return Self.snappedCropRect(clipped, in: activeCanvasBounds)
+    }
+
+    /// `clipped` (already inside `canvas`) snapped to whole pixels; nil when smaller than minimumCropSize
+    static func snappedCropRect(_ clipped: CGRect, in canvas: CGRect) -> CGRect? {
         // Edges land on whole image pixels (the image sits at 0,0) and never past the canvas, which can
         // itself end mid-pixel after elastic growth: a fractional crop would resample the whole image
-        let canvas = activeCanvasBounds
         func snap(_ v: CGFloat, low: CGFloat, high: CGFloat) -> CGFloat {
             let r = v.rounded()
             return r < low ? low.rounded(.up) : (r > high ? high.rounded(.down) : r)
@@ -559,8 +578,13 @@ public final class EditorDocument {
     /// above every drop shadow (25% black) and below the faintest stroke (the 40% highlighter).
     static func layer(_ layer: AnnotationLayer, visiblyIntersects frame: CGRect) -> Bool {
         let region = layer.getBoundingBox().intersection(frame).integral
-        guard !region.isNull, region.width >= 1, region.height >= 1 else { return false }
+        guard coversWholePixel(region) else { return false }
         return paintsVisiblePixel(layer, in: region) ?? true // can't tell: keep it
+    }
+
+    /// Whether `region` (already integral) holds at least one whole pixel
+    static func coversWholePixel(_ region: CGRect) -> Bool {
+        !region.isNull && region.width >= 1 && region.height >= 1
     }
 
     /// Whether `layer` paints a pixel at least ~31% opaque inside `region` (whole pixels); nil when no bitmap
@@ -659,18 +683,22 @@ public final class EditorDocument {
     }
 
     public func computeElasticBounds() {
+        let newBounds = Self.elasticCanvas(enclosing: visibleContentExtent(), image: originalImageBounds)
+        guard newBounds != activeCanvasBounds else { return }
+        activeCanvasBounds = newBounds
+        onBoundsChanged?(newBounds)
+    }
+
+    /// The image plus every visible layer (rulers are told to keep their labels on the image meanwhile)
+    private func visibleContentExtent() -> CanvasExtent {
         var extent = CanvasExtent(originalImageBounds)
         for layer in layers where layer.isVisible {
-            if let ruler = layer as? DimensionLayer { ruler.labelBounds = originalImageBounds }
+            (layer as? DimensionLayer)?.labelBounds = originalImageBounds
             guard let layerBounds = Self.elasticBounds(of: layer) else { continue }
             // Union of everything that reaches past the image (padded once below)
             extent.include(layerBounds)
         }
-        let newBounds = Self.elasticCanvas(enclosing: extent, image: originalImageBounds)
-        if newBounds != activeCanvasBounds {
-            activeCanvasBounds = newBounds
-            onBoundsChanged?(newBounds)
-        }
+        return extent
     }
 
     /// The area a layer needs on the canvas. Blur/spotlight areas count by their own rects, not the padded hit

@@ -34,13 +34,20 @@ public final class ImpactAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     static func launchAction(for args: [String]) -> LaunchAction {
-        if let idx = args.firstIndex(of: "--file"), idx + 1 < args.count {
-            return .openFile(args[idx + 1])
-        }
-        if args.count > 1 && !args[1].hasPrefix("-") {
-            return .openFile(args[1])
-        }
-        return .openEmptyEditor
+        guard let path = fileFlagPath(in: args) ?? barePath(in: args) else { return .openEmptyEditor }
+        return .openFile(path)
+    }
+
+    /// The path after `--file`, when one follows it
+    static func fileFlagPath(in args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: "--file"), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    /// A first argument that is not a flag
+    static func barePath(in args: [String]) -> String? {
+        guard args.count > 1, !args[1].hasPrefix("-") else { return nil }
+        return args[1]
     }
 
     func performLaunchAction(_ action: LaunchAction) {
@@ -69,8 +76,17 @@ public final class ImpactAppDelegate: NSObject, NSApplicationDelegate {
     /// Quitting (double Cmd+Q, Dock, logout) closes every editor first, so it saves and copies exactly like
     /// closing the window does instead of dropping the annotations
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        Self.closeEditorsForTermination(NSApp.windows.compactMap { $0 as? EditorPanel }.filter { $0.isVisible || $0.isMiniaturized })
+        Self.closeEditorsForTermination(Self.openEditorPanels(in: NSApp.windows))
         return .terminateNow
+    }
+
+    /// The editor windows on screen or in the Dock
+    static func openEditorPanels(in windows: [NSWindow]) -> [EditorPanel] {
+        windows.compactMap { $0 as? EditorPanel }.filter(isOnScreenOrInDock)
+    }
+
+    static func isOnScreenOrInDock(_ window: NSWindow) -> Bool {
+        window.isVisible || window.isMiniaturized
     }
 
     /// Closes each editor the way its close button does: commits typing, copies, saves unsaved work
@@ -100,9 +116,14 @@ public final class ImpactAppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupDoubleCmdQMonitor() {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self else { return event }
-            return self.handleKeyDown(event, at: ProcessInfo.processInfo.systemUptime)
+            Self.monitoredKeyDown(event, delegate: self, at: ProcessInfo.processInfo.systemUptime)
         }
+    }
+
+    /// The key monitor's result: passes the event on once the delegate is gone
+    static func monitoredKeyDown(_ event: NSEvent, delegate: ImpactAppDelegate?, at now: TimeInterval) -> NSEvent? {
+        guard let delegate = delegate else { return event }
+        return delegate.handleKeyDown(event, at: now)
     }
 
     /// Cmd+Q (keyCode 12 on macOS QWERTY, charactersIgnoringModifiers == "q")

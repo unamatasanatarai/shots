@@ -25,18 +25,37 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
 
     /// Writes the promise to the general pasteboard. `makeImage` runs at most once, on the first paste;
     /// already encoded PNG data is put on the pasteboard as is.
-    public static func write(pngData: Data? = nil, makeImage: @escaping () -> CGImage?) {
+    public static func write(
+        pngData: Data? = nil,
+        to pb: NSPasteboard = .general,
+        makeImage: @escaping () -> CGImage?
+    ) {
         let provider = LazyImagePasteboard(makeImage: makeImage, pngData: pngData)
         // Once the app is quitting nobody is left to fulfil a promise: put real PNG data on the pasteboard
         if isTerminating {
-            lock.lock()
-            defer { lock.unlock() }
-            current = nil
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            if let png = provider.data(for: .png) { pb.setData(png, forType: .png) }
+            writeEncoded(provider, to: pb)
             return
         }
+        let item = promisedItem(provider, pngData: pngData)
+        lock.lock()
+        defer { lock.unlock() }
+        pb.clearContents()
+        pb.writeObjects([item])
+        provider.changeCount = pb.changeCount
+        current = provider
+    }
+
+    /// Puts the provider's PNG on `pb` right away (nothing when it has no image)
+    static func writeEncoded(_ provider: LazyImagePasteboard, to pb: NSPasteboard) {
+        lock.lock()
+        defer { lock.unlock() }
+        current = nil
+        pb.clearContents()
+        if let png = provider.data(for: .png) { pb.setData(png, forType: .png) }
+    }
+
+    /// A pasteboard item promising PNG and TIFF; already encoded PNG data goes in as is
+    static func promisedItem(_ provider: LazyImagePasteboard, pngData: Data?) -> NSPasteboardItem {
         let item = NSPasteboardItem()
         if let data = pngData {
             item.setData(data, forType: .png)
@@ -44,14 +63,7 @@ public final class LazyImagePasteboard: NSObject, NSPasteboardItemDataProvider {
         } else {
             item.setDataProvider(provider, forTypes: [.png, .tiff])
         }
-
-        let pb = NSPasteboard.general
-        lock.lock()
-        defer { lock.unlock() }
-        pb.clearContents()
-        pb.writeObjects([item])
-        provider.changeCount = pb.changeCount
-        current = provider
+        return item
     }
 
     public static func write(image: CGImage, pngData: Data? = nil) {
