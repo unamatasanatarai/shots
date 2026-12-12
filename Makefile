@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help kill build-shots build-impact dmg run run-shots run-impact test-shots test-impact release revoke reset-cache clean
+.PHONY: help kill build-shots build-impact dmg run run-shots run-impact test-shots test-impact coverage crap crap-baseline release revoke reset-cache clean
 
 ## help: Display this help message
 help:
@@ -51,6 +51,19 @@ test-shots:
 ## test-impact: Run Image Annotation Engine unit test suite for Impact
 test-impact:
 	@./scripts/test-impact.sh
+
+## coverage: Run the Shots and Impact tests with code coverage (report in build/coverage/)
+coverage:
+	@./scripts/coverage.sh
+
+## crap: CRAP risk scores; fails on functions over the threshold that are new or worse than the baseline
+crap:
+	@python3 tools/crap/test_crap.py
+	@./tools/crap/run.sh --recompute
+
+## crap-baseline: Accept the current CRAP scores as the new baseline (tools/crap/baseline.*)
+crap-baseline:
+	@./tools/crap/run.sh --recompute --baseline
 
 # Capture positional arguments for release targets (e.g. make release 1.1.0)
 ifeq ($(firstword $(MAKECMDGOALS)),release)

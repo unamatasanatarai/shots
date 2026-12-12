@@ -183,6 +183,8 @@ make test-shots
 make test-impact
 ```
 
+**CRAP risk gate.** `make crap` builds both suites with coverage instrumentation, scores every function, method and closure with CRAP = complexity² × (1 − coverage)³ + complexity, and fails when a function over the threshold (6) is new or scores worse than in `tools/crap/baseline.json`. Reports land in `build/crap/report.{json,html}`; `make crap-baseline` accepts the current scores.
+
 **Verified Test Coverage (99 Tests Passing):**
 - **Stress & Throughput**: Concurrent 8K UHD encoding benchmarks, 50 concurrent same-second disk writes without collision, sub-150ms indexing of 1,000-file directories, and 60-frame continuous stitching clamped at 20,000px.
 - **Mathematical Integrity**: Quadratic Bezier curvature preservation, 8-handle rectangular catchment mechanics, and negative-origin multi-monitor desktop geometry.
@@ -201,6 +203,9 @@ make test-impact
 | `make dmg` | Generates a styled, branded Retina `.dmg` installer with custom layout |
 | `make test-shots` | Executes the 53-assertion native test suite for Shots |
 | `make test-impact` | Executes the 46-assertion annotation engine test suite for Impact |
+| `make coverage` | Runs both test suites with code coverage (reports in `build/coverage/`) |
+| `make crap` | CRAP risk scores; fails on new or worsened functions over the threshold |
+| `make crap-baseline` | Accepts the current CRAP scores as the new baseline |
 | `make release <ver>` | Validates tests, bumps version, builds DMG, tags git, and creates GitHub release |
 | `make reset-cache` | Revokes TCC permissions and rebuilds macOS LaunchServices / Icon caches |
 | `make clean` | Removes all temporary binaries and build directories |
