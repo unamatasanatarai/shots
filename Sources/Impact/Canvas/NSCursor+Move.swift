@@ -64,80 +64,68 @@ public extension NSCursor {
     /// Helper to render sleek directional arrow cursors
     private static func makeSleekCursor(angles: [CGFloat]) -> NSCursor {
         let size = NSSize(width: 28, height: 28)
-        let center = CGPoint(x: 14, y: 14)
+        let img = NSImage(size: size, flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            drawSleekArrows(angles: angles, in: ctx)
+            return true
+        }
+        return NSCursor(image: img, hotSpot: NSPoint(x: 14, y: 14))
+    }
+
+    /// Geometry of one sleek cursor drawing pass
+    struct SleekArrowPass {
+        let color: CGColor
+        let lineWidth: CGFloat
+        let tipDistance: CGFloat
+        let headLength: CGFloat
+        let headHalfWidth: CGFloat
+    }
+
+    /// A crisp white border/halo for high contrast across dark and light canvases, then the solid black core
+    static func drawSleekArrows(angles: [CGFloat], in ctx: CGContext) {
         let armLen: CGFloat = 10.0
         let headLen: CGFloat = 4.8
         let headWidth: CGFloat = 4.8
         let stemWidth: CGFloat = 1.6
+        let halo = SleekArrowPass(color: NSColor.white.cgColor, lineWidth: stemWidth + 2.0, tipDistance: armLen + 0.6,
+                                  headLength: headLen + 0.6, headHalfWidth: headWidth / 2.0 + 0.8)
+        let core = SleekArrowPass(color: NSColor.black.cgColor, lineWidth: stemWidth, tipDistance: armLen,
+                                  headLength: headLen, headHalfWidth: headWidth / 2.0)
+        drawSleekPass(halo, angles: angles, in: ctx)
+        drawSleekPass(core, angles: angles, in: ctx)
+    }
 
-        let img = NSImage(size: size, flipped: true) { _ in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+    /// One pass: a stem from the center and a filled head per angle
+    static func drawSleekPass(_ pass: SleekArrowPass, angles: [CGFloat], in ctx: CGContext) {
+        let center = CGPoint(x: 14, y: 14)
+        ctx.saveGState()
+        ctx.setStrokeColor(pass.color)
+        ctx.setFillColor(pass.color)
+        ctx.setLineWidth(pass.lineWidth)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.miter)
+        for a in angles {
+            let cosA = cos(a)
+            let sinA = sin(a)
+            let perpX = -sinA
+            let perpY = cosA
+            let tip = CGPoint(x: center.x + cosA * pass.tipDistance, y: center.y + sinA * pass.tipDistance)
+            let base = CGPoint(x: tip.x - cosA * pass.headLength, y: tip.y - sinA * pass.headLength)
+            let p1 = CGPoint(x: base.x + perpX * pass.headHalfWidth, y: base.y + perpY * pass.headHalfWidth)
+            let p2 = CGPoint(x: base.x - perpX * pass.headHalfWidth, y: base.y - perpY * pass.headHalfWidth)
 
-            // Pass 1: Crisp white border/halo for high contrast across dark and light canvases
-            ctx.saveGState()
-            ctx.setStrokeColor(NSColor.white.cgColor)
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.setLineWidth(stemWidth + 2.0)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.miter)
+            ctx.move(to: center)
+            ctx.addLine(to: base)
+            ctx.strokePath()
 
-            for a in angles {
-                let cosA = cos(a)
-                let sinA = sin(a)
-                let perpX = -sinA
-                let perpY = cosA
-                let tip = CGPoint(x: center.x + cosA * (armLen + 0.6), y: center.y + sinA * (armLen + 0.6))
-                let base = CGPoint(x: tip.x - cosA * (headLen + 0.6), y: tip.y - sinA * (headLen + 0.6))
-                let p1 = CGPoint(x: base.x + perpX * (headWidth / 2.0 + 0.8), y: base.y + perpY * (headWidth / 2.0 + 0.8))
-                let p2 = CGPoint(x: base.x - perpX * (headWidth / 2.0 + 0.8), y: base.y - perpY * (headWidth / 2.0 + 0.8))
-
-                ctx.move(to: center)
-                ctx.addLine(to: base)
-                ctx.strokePath()
-
-                ctx.beginPath()
-                ctx.move(to: tip)
-                ctx.addLine(to: p1)
-                ctx.addLine(to: p2)
-                ctx.closePath()
-                ctx.fillPath()
-            }
-            ctx.restoreGState()
-
-            // Pass 2: Solid black core
-            ctx.saveGState()
-            ctx.setStrokeColor(NSColor.black.cgColor)
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.setLineWidth(stemWidth)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.miter)
-
-            for a in angles {
-                let cosA = cos(a)
-                let sinA = sin(a)
-                let perpX = -sinA
-                let perpY = cosA
-                let tip = CGPoint(x: center.x + cosA * armLen, y: center.y + sinA * armLen)
-                let base = CGPoint(x: tip.x - cosA * headLen, y: tip.y - sinA * headLen)
-                let p1 = CGPoint(x: base.x + perpX * (headWidth / 2.0), y: base.y + perpY * (headWidth / 2.0))
-                let p2 = CGPoint(x: base.x - perpX * (headWidth / 2.0), y: base.y - perpY * (headWidth / 2.0))
-
-                ctx.move(to: center)
-                ctx.addLine(to: base)
-                ctx.strokePath()
-
-                ctx.beginPath()
-                ctx.move(to: tip)
-                ctx.addLine(to: p1)
-                ctx.addLine(to: p2)
-                ctx.closePath()
-                ctx.fillPath()
-            }
-            ctx.restoreGState()
-
-            return true
+            ctx.beginPath()
+            ctx.move(to: tip)
+            ctx.addLine(to: p1)
+            ctx.addLine(to: p2)
+            ctx.closePath()
+            ctx.fillPath()
         }
-        return NSCursor(image: img, hotSpot: NSPoint(x: 14, y: 14))
+        ctx.restoreGState()
     }
 
     /// Sleek 4-directional move cursor

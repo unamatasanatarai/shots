@@ -117,6 +117,11 @@ enum CanvasTests {
         runCropTests(testRunner)
         runKeyboardTests(testRunner)
         runEditingSessionTests(testRunner)
+        runGestureGeometryTests(testRunner)
+        runPressTests(testRunner)
+        runDragTests(testRunner)
+        runZoomTests(testRunner)
+        runPlumbingTests(testRunner)
     }
 
     // MARK: - CalloutTextView
@@ -1045,6 +1050,752 @@ enum CanvasTests {
             h.canvas.endCalloutEditing()
             assert(h.doc.layers.count == 1 && !h.doc.layers.contains(where: { $0.id == fresh.id }))
             h.close()
+        }
+    }
+
+    // MARK: - Gesture geometry
+
+    private final class MockPinch: NSEvent {
+        let delta: CGFloat
+        let location: NSPoint
+        init(delta: CGFloat, location: NSPoint = NSPoint(x: 100, y: 100)) {
+            self.delta = delta
+            self.location = location
+            super.init()
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override var magnification: CGFloat { delta }
+        override var locationInWindow: NSPoint { location }
+        override var type: NSEvent.EventType { .magnify }
+    }
+
+    private static func scrollEvent(lines: Int32, pixels: Bool = false, command: Bool = true) -> NSEvent {
+        let cg = CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0)!
+        cg.flags = command ? .maskCommand : []
+        return NSEvent(cgEvent: cg)!
+    }
+
+    @MainActor
+    private static func runGestureGeometryTests(_ testRunner: (String, () throws -> Void) -> Void) {
+        typealias V = EditorCanvasView
+        let initial = CGRect(x: 100, y: 100, width: 200, height: 100) // x 100...300, y 100...200
+
+        testRunner("Canvas - Box handles resize from the opposite corner or edge") {
+            assert(near(V.boxResize(initial, handle: 0, to: CGPoint(x: 50, y: 60)), CGRect(x: 50, y: 60, width: 250, height: 140)))
+            assert(near(V.boxResize(initial, handle: 1, to: CGPoint(x: 999, y: 150)), CGRect(x: 100, y: 150, width: 200, height: 50)), "Top edge: height only")
+            assert(near(V.boxResize(initial, handle: 2, to: CGPoint(x: 350, y: 50)), CGRect(x: 100, y: 50, width: 250, height: 150)))
+            assert(near(V.boxResize(initial, handle: 3, to: CGPoint(x: 120, y: 999)), CGRect(x: 100, y: 100, width: 20, height: 100)), "Right edge: width only")
+            assert(near(V.boxResize(initial, handle: 4, to: CGPoint(x: 310, y: 210)), CGRect(x: 100, y: 100, width: 210, height: 110)))
+            assert(near(V.boxResize(initial, handle: 5, to: CGPoint(x: 0, y: 201)), CGRect(x: 100, y: 100, width: 200, height: 101)))
+            assert(near(V.boxResize(initial, handle: 6, to: CGPoint(x: 90, y: 250)), CGRect(x: 90, y: 100, width: 210, height: 150)))
+            assert(near(V.boxResize(initial, handle: 7, to: CGPoint(x: 299, y: 0)), CGRect(x: 299, y: 100, width: 4, height: 100)), "Sides keep at least 4 pt")
+            assert(near(V.boxResize(initial, handle: 0, to: CGPoint(x: 350, y: 250)), CGRect(x: 300, y: 200, width: 50, height: 50)), "Handles may cross over")
+            assert(near(V.boxResize(initial, handle: 8, to: CGPoint(x: 400, y: 300)), CGRect(x: 300, y: 200, width: 100, height: 100)), "Unknown handles act as corners")
+            assert(V.boxOppositeCorner(of: initial, handle: -1) == CGPoint(x: 300, y: 200))
+            assert(V.boxOppositeCorner(of: initial, handle: 6) == CGPoint(x: 300, y: 100))
+            assert(V.resizedSpan(false, pointer: 5, opposite: 9, origin: 1, length: 2) == (origin: 1, length: 2))
+            assert(V.resizedSpan(true, pointer: 5, opposite: 9, origin: 1, length: 2) == (origin: 5, length: 4))
+        }
+
+        testRunner("Canvas - Ellipse edge handles resize one axis, or make a circle") {
+            assert(near(V.ellipseResize(initial, handle: 0, to: CGPoint(x: 0, y: 150), circle: false)!, CGRect(x: 100, y: 150, width: 200, height: 50)))
+            assert(near(V.ellipseResize(initial, handle: 0, to: CGPoint(x: 0, y: 150), circle: true)!, CGRect(x: 175, y: 150, width: 50, height: 50)))
+            assert(near(V.ellipseResize(initial, handle: 1, to: CGPoint(x: 180, y: 0), circle: false)!, CGRect(x: 100, y: 100, width: 80, height: 100)))
+            assert(near(V.ellipseResize(initial, handle: 1, to: CGPoint(x: 180, y: 0), circle: true)!, CGRect(x: 100, y: 110, width: 80, height: 80)))
+            assert(near(V.ellipseResize(initial, handle: 2, to: CGPoint(x: 0, y: 260), circle: false)!, CGRect(x: 100, y: 100, width: 200, height: 160)))
+            assert(near(V.ellipseResize(initial, handle: 3, to: CGPoint(x: 40, y: 0), circle: false)!, CGRect(x: 40, y: 100, width: 260, height: 100)))
+            assert(V.ellipseResize(initial, handle: 4, to: .zero, circle: false) == nil, "Only the four edge handles")
+
+            // Another handle falls back to the layer's own handle update
+            let a = EllipseLayer(rect: initial), b = EllipseLayer(rect: initial)
+            V.resizeEllipse(a, V.HandleDrag(handle: 5, initial: initial, point: CGPoint(x: 10, y: 10), shift: false))
+            b.updateHandle(index: 5, to: CGPoint(x: 10, y: 10))
+            assert(a.rect == b.rect)
+            let circle = EllipseLayer(rect: initial, isPerfectCircle: true)
+            V.resizeEllipse(circle, V.HandleDrag(handle: 2, initial: initial, point: CGPoint(x: 0, y: 160), shift: false))
+            assert(near(circle.rect, CGRect(x: 170, y: 100, width: 60, height: 60)), "A perfect circle stays round")
+            let shifted = EllipseLayer(rect: initial)
+            V.resizeEllipse(shifted, V.HandleDrag(handle: 3, initial: initial, point: CGPoint(x: 200, y: 0), shift: true))
+            assert(near(shifted.rect, CGRect(x: 200, y: 100, width: 100, height: 100)), "Shift makes a circle")
+        }
+
+        testRunner("Canvas - Filter handles resize the rect they belong to") {
+            let filter = FilterLayer(rects: [CGRect(x: 0, y: 0, width: 50, height: 50), CGRect(x: 100, y: 100, width: 80, height: 60)], filterMode: .gaussian)
+            V.resizeFilterRect(filter, V.HandleDrag(handle: 12, initial: filter.rects[1], point: CGPoint(x: 200, y: 200), shift: false))
+            assert(near(filter.rects[1], CGRect(x: 100, y: 100, width: 100, height: 100)), "Handle 12 is rect 1's bottom-right corner")
+            assert(near(filter.rects[0], CGRect(x: 0, y: 0, width: 50, height: 50)))
+            V.resizeFilterRect(filter, V.HandleDrag(handle: 16, initial: .zero, point: .zero, shift: false))
+            assert(filter.rects.count == 2 && near(filter.rects[1], CGRect(x: 100, y: 100, width: 100, height: 100)), "A handle past the rects does nothing")
+
+            assert(V.draggedRectIndex(active: 2, selected: 1, count: 5) == 2)
+            assert(V.draggedRectIndex(active: nil, selected: 1, count: 5) == 1)
+            assert(V.draggedRectIndex(active: nil, selected: nil, count: 5) == 4)
+
+            assert(V.selectRect(1, of: filter) == filter.rects[1] && filter.selectedRectIndex == 1)
+            assert(V.selectRect(5, of: filter) == nil && filter.selectedRectIndex == 5)
+            assert(V.handleDragStartRect(of: filter, handle: 9) == filter.rects[1] && filter.selectedRectIndex == 1)
+            let rect = RectangleLayer(rect: initial), ellipse = EllipseLayer(rect: initial.insetBy(dx: 10, dy: 10))
+            assert(V.boxRect(of: rect) == initial && V.boxRect(of: ellipse) == ellipse.rect)
+            assert(V.boxRect(of: LineLayer(start: .zero, end: CGPoint(x: 5, y: 5))) == nil)
+            assert(V.handleDragStartRect(of: rect, handle: 3) == initial)
+            assert(V.handleDragStartRect(of: LineLayer(start: .zero, end: CGPoint(x: 5, y: 5)), handle: 1) == nil)
+        }
+
+        testRunner("Canvas - Creation geometry: ellipses, circles, snapped lines, freehand spacing") {
+            let start = CGPoint(x: 100, y: 100)
+            assert(near(V.ellipseCreationRect(from: start, to: CGPoint(x: 60, y: 130), circle: false), CGRect(x: 60, y: 100, width: 40, height: 30)))
+            assert(near(V.ellipseCreationRect(from: start, to: CGPoint(x: 60, y: 130), circle: true), CGRect(x: 60, y: 100, width: 40, height: 40)))
+            assert(near(V.ellipseCreationRect(from: start, to: CGPoint(x: 130, y: 70), circle: true), CGRect(x: 100, y: 70, width: 30, height: 30)))
+            assert(V.squared(CGSize(width: -3, height: 5)) == CGSize(width: -5, height: 5))
+            assert(V.signed(5, like: -1) == -5 && V.signed(5, like: 0) == 5)
+
+            assert(near(V.snappedLineEnd(from: start, to: CGPoint(x: 200, y: 110)), CGPoint(x: 100 + hypot(CGFloat(100), CGFloat(10)), y: 100)), "Snaps to horizontal")
+            let diagonal = V.snappedLineEnd(from: start, to: CGPoint(x: 200, y: 190))
+            assert(abs((diagonal.x - 100) - (diagonal.y - 100)) < 0.001 && abs(hypot(diagonal.x - 100, diagonal.y - 100) - hypot(CGFloat(100), CGFloat(90))) < 0.001, "Snaps to 45°")
+
+            assert(V.shouldAppend(start, after: nil))
+            assert(!V.shouldAppend(CGPoint(x: 101, y: 100), after: start), "Closer than 2 pt is skipped")
+            assert(V.shouldAppend(CGPoint(x: 102, y: 100), after: start))
+        }
+
+        testRunner("Canvas - Crop gesture tables") {
+            let sel = CGRect(x: 10, y: 10, width: 100, height: 80)
+            if case .resizing(let handle, let r)? = V.cropGesture(for: .handle(3), selection: sel, at: .zero) {
+                assert(handle == 3 && r == sel)
+            } else {
+                assert(false, "A handle resizes")
+            }
+            if case .moving(let r, let s)? = V.cropGesture(for: .inside, selection: sel, at: CGPoint(x: 50, y: 50)) {
+                assert(r == sel && s == CGPoint(x: 50, y: 50))
+            } else {
+                assert(false, "The inside moves")
+            }
+            if case .pending(let s)? = V.cropGesture(for: .outside, selection: sel, at: CGPoint(x: 1, y: 2)) {
+                assert(s == CGPoint(x: 1, y: 2))
+            } else {
+                assert(false, "Outside starts a new selection")
+            }
+            assert(V.cropGesture(for: .annotation, selection: sel, at: .zero) == nil)
+
+            assert(V.draggedCropRect(for: .creating(start: CGPoint(x: 50, y: 50)), to: CGPoint(x: 20, y: 70)) == CGRect(x: 20, y: 50, width: 30, height: 20))
+            assert(V.draggedCropRect(for: .resizing(handle: 4, initial: sel), to: CGPoint(x: 200, y: 200)) == CGRect(x: 10, y: 10, width: 190, height: 190))
+            assert(V.draggedCropRect(for: .moving(initial: sel, start: .zero), to: .zero) == nil)
+            assert(V.draggedCropRect(for: .pending(start: .zero), to: .zero) == nil)
+            assert(V.edge(true, dragged: 1, fixed: 2) == 1 && V.edge(false, dragged: 1, fixed: 2) == 2)
+
+            let h = Harness()
+            h.canvas.setCropSelection(sel)
+            assert(h.canvas.cropSelection(for: .pending(start: .zero), at: CGPoint(x: 300, y: 300)) == sel, "A pending press changes nothing")
+            assert(h.canvas.clampedCropSelection(CGRect(x: 350, y: 250, width: 100, height: 100)) == CGRect(x: 350, y: 250, width: 50, height: 50))
+            assert(h.canvas.clampedCropSelection(CGRect(x: 500, y: 500, width: 10, height: 10)) == nil, "Nothing left on the canvas")
+            h.close()
+        }
+
+        testRunner("Canvas - Crop label placement per side") {
+            let canvas = CGRect(x: 0, y: 0, width: 400, height: 300)
+            assert(V.cropLabelY(selection: CGRect(x: 0, y: 0, width: 10, height: 100), canvas: canvas, gap: 10, height: 40) == 110, "Below")
+            assert(V.cropLabelY(selection: CGRect(x: 0, y: 200, width: 10, height: 80), canvas: canvas, gap: 10, height: 40) == 150, "Above")
+            assert(V.cropLabelY(selection: CGRect(x: 0, y: 20, width: 10, height: 260), canvas: canvas, gap: 10, height: 40) == 230, "Inside the bottom edge")
+            assert(V.cropLabelX(selection: CGRect(x: 0, y: 0, width: 20, height: 10), canvas: canvas, halfWidth: 30, margin: 4) == 34, "Kept on the canvas")
+            assert(V.cropLabelX(selection: CGRect(x: 100, y: 0, width: 20, height: 10), canvas: canvas, halfWidth: 300, margin: 4) == 200, "Too wide: centered on the canvas")
+        }
+
+        testRunner("Canvas - Layer kind helpers") {
+            let spot = FilterLayer(rects: [CGRect(x: 0, y: 0, width: 20, height: 20)], filterMode: .spotlight)
+            let blur = FilterLayer(rects: [CGRect(x: 0, y: 0, width: 20, height: 20)], filterMode: .gaussian)
+            assert(V.asSpotlight(spot) === spot && V.asSpotlight(blur) == nil && V.asSpotlight(RectangleLayer(rect: initial)) == nil)
+            assert(V.visibleSpotlight(spot) === spot)
+            spot.isVisible = false
+            assert(V.visibleSpotlight(spot) == nil)
+            assert(V.blurFilter(blur, reaching: CGRect(x: 5, y: 5, width: 5, height: 5)) === blur)
+            assert(V.blurFilter(blur, reaching: CGRect(x: 500, y: 500, width: 5, height: 5)) == nil)
+            assert(V.blurFilter(spot, reaching: CGRect(x: 5, y: 5, width: 5, height: 5)) == nil)
+            assert(V.pressSwitchesToSelect(.rectangle) && !V.pressSwitchesToSelect(.select) && !V.pressSwitchesToSelect(.blur))
+
+            assert(V.outlineLayer(forHovered: nil) == nil && V.outlineLayer(forHovered: blur) == nil)
+            let rect = RectangleLayer(rect: initial)
+            assert(V.outlineLayer(forHovered: rect) === rect && V.outlineLayer(forHovered: spot) === spot)
+
+            assert(V.outlinePath(of: [], cornerRadius: 4) == nil)
+            assert(V.outlinePath(of: [CGRect(x: 0, y: 0, width: 0, height: 10)], cornerRadius: 4) == nil, "Rects without area have no outline")
+            assert(V.outlinePath(of: [CGRect(x: 0, y: 0, width: 10, height: 10)], cornerRadius: 4) != nil)
+            assert(V.hasArea(CGRect(x: 0, y: 0, width: 1, height: 1)) && !V.hasArea(CGRect(x: 0, y: 0, width: 1, height: 0)))
+
+            let holes = FilterLayer(rects: [CGRect(x: 0, y: 0, width: 20, height: 20), CGRect(x: 40, y: 0, width: 20, height: 20)], filterMode: .spotlight)
+            assert(V.selectedHole(of: holes) == nil, "No hole selected")
+            holes.selectedRectIndex = 5
+            assert(V.selectedHole(of: holes) == nil, "A stale index")
+            holes.selectedRectIndex = 1
+            assert(V.selectedHole(of: holes)?.1 == 1)
+
+            let visible = RectangleLayer(rect: CGRect(x: 0, y: 0, width: 100, height: 100), fillStyle: .solid)
+            assert(V.anyVisible([visible], contains: CGPoint(x: 50, y: 50)))
+            visible.isVisible = false
+            assert(!V.anyVisible([visible], contains: CGPoint(x: 50, y: 50)), "Hidden layers do not count")
+        }
+
+        testRunner("Canvas - Handle cursors and points per layer kind") {
+            assert(V.isBoxLayer(RectangleLayer(rect: initial)) && V.isBoxLayer(FilterLayer(rects: [initial], filterMode: .gaussian)))
+            assert(!V.isBoxLayer(EllipseLayer(rect: initial)))
+            assert(V.shapeHandleCursor(on: RectangleLayer(rect: initial), handleIndex: 9) === NSCursor.sleekResizeUpDown, "Box handles repeat every 8")
+            assert(V.shapeHandleCursor(on: EllipseLayer(rect: initial), handleIndex: 1) === NSCursor.sleekResizeLeftRight)
+            assert(V.shapeHandleCursor(on: LineLayer(start: .zero, end: CGPoint(x: 10, y: 0)), handleIndex: 0) == nil)
+            assert(V.endpointHandleCursor(on: LineLayer(start: .zero, end: CGPoint(x: 10, y: 0))) === NSCursor.sleekResizeLeftRight)
+            assert(V.endpointHandleCursor(on: RectangleLayer(rect: initial)) == nil)
+            assert(V.isHorizontalAxis(0) && V.isHorizontalAxis(22.5) && !V.isHorizontalAxis(-22.5))
+            assert(V.isVerticalAxis(90) && V.isVerticalAxis(-67.5) && !V.isVerticalAxis(45))
+            assert(V.diagonalCursor(forDegrees: 45) === NSCursor.sleekResizeDiagonalNWSE && V.diagonalCursor(forDegrees: -45) === NSCursor.sleekResizeDiagonalNESW)
+
+            let spot = FilterLayer(rects: [CGRect(x: 0, y: 0, width: 20, height: 20), CGRect(x: 40, y: 0, width: 20, height: 20)], filterMode: .spotlight, selectedRectIndex: 1)
+            assert(V.filterHandlePoints(spot).count == 8, "The spotlight shows its selected hole's handles")
+            assert(V.filterHandlePoints(FilterLayer(rects: spot.rects, filterMode: .gaussian)).count == 16)
+            assert(V.noHandlePoints(TextLayer(center: .zero)) == [] && V.noHandlePoints(RectangleLayer(rect: initial)) == nil)
+            assert(V.nonCalloutHandlePoints(CounterLayer(tip: CGPoint(x: 50, y: 50), value: 1)).count == 4, "Unknown kinds get the box corners")
+        }
+    }
+
+    // MARK: - Mouse presses
+
+    /// The handle point of `layer` with index `i`
+    private static func handlePoint(_ layer: AnnotationLayer, _ i: Int) -> CGPoint {
+        EditorCanvasView.shapeHandlePoints(layer)![i]
+    }
+
+    @MainActor
+    private static func runPressTests(_ testRunner: (String, () throws -> Void) -> Void) {
+        testRunner("Canvas - Each drawing tool starts its own layer") {
+            let h = Harness()
+            let expected: [LayerType: AnnotationLayer.Type] = [
+                .arrow: ArrowLayer.self, .arrowText: ArrowLayer.self, .rectangle: RectangleLayer.self, .ellipse: EllipseLayer.self,
+                .line: LineLayer.self, .pen: PenLayer.self, .highlighter: HighlighterLayer.self, .counter: CounterLayer.self,
+                .dimension: DimensionLayer.self, .spotlight: FilterLayer.self, .blur: FilterLayer.self, .callout: CalloutLayer.self,
+                .text: TextLayer.self
+            ]
+            for (tool, type) in expected {
+                let layer = h.canvas.makeLayer(for: tool, at: CGPoint(x: 50, y: 60))
+                assert(layer.map { ObjectIdentifier(Swift.type(of: $0)) } == ObjectIdentifier(type), "\(tool) makes \(type)")
+            }
+            assert(h.canvas.makeLayer(for: .select, at: .zero) == nil)
+            assert((h.canvas.makeLayer(for: .spotlight, at: .zero) as? FilterLayer)?.filterMode == .spotlight)
+            assert((h.canvas.makeLayer(for: .blur, at: .zero) as? FilterLayer)?.filterMode == .gaussian)
+            assert((h.canvas.makeLayer(for: .highlighter, at: .zero) as? HighlighterLayer)?.strokeWidth == 20.0)
+            assert((h.canvas.makeLayer(for: .dimension, at: .zero) as? DimensionLayer)?.labelBounds == h.doc.originalImageBounds)
+            assert((h.canvas.makeLayer(for: .counter, at: .zero) as? CounterLayer)?.value == h.doc.nextCounterValue())
+            assert((h.canvas.makeLayer(for: .ellipse, at: .zero) as? EllipseLayer)?.isPerfectCircle == false)
+            h.canvas.updateShiftState(true)
+            assert((h.canvas.makeLayer(for: .ellipse, at: .zero) as? EllipseLayer)?.isPerfectCircle == true, "Shift at the press draws a circle")
+            h.canvas.updateShiftState(false)
+            h.close()
+        }
+
+        testRunner("Canvas - Pressing a selected layer's handle keeps the selection, switching to Select") {
+            let h = Harness()
+            let a = RectangleLayer(rect: CGRect(x: 20, y: 20, width: 60, height: 60), color: "#00FF00")
+            var b = RectangleLayer(rect: CGRect(x: 100, y: 100, width: 200, height: 100), color: "#0000FF")
+            h.doc.addLayer(a)
+            h.doc.addLayer(b)
+            h.doc.activeTool = .arrow
+            h.doc.selectedLayerIDs = [b.id]
+            h.doc.activeColor = "#123456"
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, handlePoint(b, 0)))
+            assert(h.doc.activeTool == .select && h.doc.selectedLayerIDs == [b.id] && h.doc.activeColor == "#0000FF", "Switching tools selects it again")
+            assert(h.canvas.activeDraggingLayer === b)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 50, y: 60)))
+            assert(near(b.rect, CGRect(x: 50, y: 60, width: 250, height: 140)), "The corner follows; the opposite corner stays")
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 50, y: 60)))
+            assert(h.canvas.activeDraggingLayer == nil)
+            h.doc.undo()
+            // Undo restores clones of the layers
+            b = (h.doc.layers.first { $0.id == b.id } as? RectangleLayer) ?? b
+            assert(near(b.rect, CGRect(x: 100, y: 100, width: 200, height: 100)), "One undo step")
+
+            // With the Select tool, a selected layer's handle press keeps the tool and does not reselect
+            h.doc.selectedLayerIDs = [b.id]
+            h.doc.activeColor = "#123456"
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, handlePoint(b, 3)))
+            assert(h.doc.activeColor == "#123456", "Not selected again")
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 120, y: 0)))
+            assert(near(b.rect, CGRect(x: 100, y: 100, width: 20, height: 100)), "The right edge changes the width only")
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 120, y: 0)))
+            h.close()
+        }
+
+        testRunner("Canvas - Pressing any layer's handle selects it; the Blur tool stays") {
+            let h = Harness()
+            let ellipse = EllipseLayer(rect: CGRect(x: 100, y: 100, width: 200, height: 100))
+            h.doc.addLayer(ellipse)
+            h.doc.activeTool = .blur
+            h.doc.selectedLayerIDs = []
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, handlePoint(ellipse, 0)))
+            assert(h.doc.activeTool == .blur && h.doc.selectedLayerIDs == [ellipse.id])
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 0, y: 150)))
+            assert(near(ellipse.rect, CGRect(x: 100, y: 150, width: 200, height: 50)))
+            h.canvas.updateShiftState(true)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 0, y: 150)))
+            assert(near(ellipse.rect, CGRect(x: 175, y: 150, width: 50, height: 50)), "Shift keeps it a circle")
+            h.canvas.updateShiftState(false)
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 0, y: 150)))
+
+            // A drawing tool reverts to Select
+            h.doc.activeTool = .pen
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, handlePoint(ellipse, 1)))
+            assert(h.doc.activeTool == .select && h.doc.selectedLayerIDs == [ellipse.id])
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, handlePoint(ellipse, 1)))
+            h.close()
+        }
+
+        testRunner("Canvas - Filter handles and bodies drag the rect they belong to") {
+            let h = Harness()
+            let blur = FilterLayer(rects: [CGRect(x: 50, y: 50, width: 60, height: 40), CGRect(x: 200, y: 100, width: 80, height: 60)], filterMode: .gaussian)
+            h.doc.addLayer(blur)
+            h.doc.selectedLayerIDs = []
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 280, y: 160)))
+            assert(blur.selectedRectIndex == 1, "The press selects the rect of the handle")
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 300, y: 200)))
+            assert(near(blur.rects[1], CGRect(x: 200, y: 100, width: 100, height: 100)))
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 300, y: 200)))
+
+            // The body: the rect under the pointer moves
+            h.doc.selectedLayerIDs = []
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 65, y: 50)))
+            assert(h.doc.selectedLayerIDs == [blur.id] && blur.selectedRectIndex == 0)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 75, y: 55)))
+            assert(blur.rects[0].origin == CGPoint(x: 60, y: 55) && blur.rects[1].origin == CGPoint(x: 200, y: 100))
+            // Its rects gone mid-drag: nothing to move
+            let saved = blur.rects
+            blur.rects = []
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 85, y: 60)))
+            assert(blur.rects.isEmpty)
+            blur.rects = saved
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 85, y: 60)))
+
+            // The selected filter's body with a drawing tool: Select tool, same layer
+            h.doc.activeTool = .line
+            h.doc.selectedLayerIDs = [blur.id]
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 225, y: 100)))
+            assert(h.doc.activeTool == .select && h.doc.selectedLayerIDs == [blur.id] && blur.selectedRectIndex == 1)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 235, y: 100)))
+            assert(blur.rects[1].origin == CGPoint(x: 210, y: 100))
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 235, y: 100)))
+            h.close()
+        }
+
+        testRunner("Canvas - Handles of other layers move the handle itself") {
+            let h = Harness()
+            let line = LineLayer(start: CGPoint(x: 50, y: 250), end: CGPoint(x: 150, y: 250))
+            h.doc.addLayer(line)
+            let reference = LineLayer(start: line.start, end: line.end)
+            guard let handle = line.hitTestHandle(point: CGPoint(x: 150, y: 250)) else {
+                throw NSError(domain: "CanvasTests", code: 10, userInfo: [NSLocalizedDescriptionKey: "The line end must be a handle"])
+            }
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 150, y: 250)))
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 180, y: 260)))
+            reference.updateHandle(index: handle, to: CGPoint(x: 180, y: 260))
+            assert(line.start == reference.start && line.end == reference.end && line.end != CGPoint(x: 150, y: 250))
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 180, y: 260)))
+            h.close()
+        }
+
+        testRunner("Canvas - Body presses select and drag, switching drawing tools to Select") {
+            let h = Harness()
+            let rect = RectangleLayer(rect: CGRect(x: 100, y: 100, width: 100, height: 80), fillStyle: .solid)
+            h.doc.addLayer(rect)
+            h.doc.activeTool = .rectangle
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 150, y: 140)))
+            assert(h.doc.activeTool == .select && h.doc.selectedLayerIDs == [rect.id], "No new rectangle: the hit layer is selected")
+            assert(h.canvas.activeCreatingLayer == nil)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 160, y: 145)))
+            assert(rect.rect.origin == CGPoint(x: 110, y: 105))
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 160, y: 145)))
+
+            // The selected one with a drawing tool
+            h.doc.activeTool = .ellipse
+            h.doc.selectedLayerIDs = [rect.id]
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 150, y: 140)))
+            assert(h.doc.activeTool == .select && h.doc.selectedLayerIDs == [rect.id])
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 150, y: 140)))
+            h.close()
+        }
+
+        testRunner("Canvas - Text bodies: double-click edits, a click on the selected one edits on mouse-up") {
+            let h = Harness()
+            let text = TextLayer(text: "Hello", center: CGPoint(x: 200, y: 150))
+            h.doc.addLayer(text)
+            h.doc.selectedLayerIDs = []
+            let body = CGPoint(x: text.bodyRect.midX, y: text.bodyRect.midY)
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, body, clickCount: 2))
+            assert(h.canvas.isEditingCallout, "A double-click edits")
+            // While editing, a press inside does nothing, outside finishes editing
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, body))
+            assert(h.canvas.isEditingCallout)
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 20, y: 280)))
+            assert(!h.canvas.isEditingCallout && h.doc.layers.count == 1)
+
+            // A click on the selected text edits on mouse-up
+            h.doc.selectedLayerIDs = [text.id]
+            h.click(body)
+            assert(h.canvas.isEditingCallout)
+            h.canvas.endCalloutEditing()
+
+            // A tiny movement stays a click; a real drag moves it without editing
+            h.doc.selectedLayerIDs = [text.id]
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, body))
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: body.x + 2, y: body.y)))
+            assert(text.center == CGPoint(x: 200, y: 150), "Within 3 pt the text stays")
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: body.x + 10, y: body.y)))
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: body.x + 10, y: body.y)))
+            assert(!h.canvas.isEditingCallout && text.center != CGPoint(x: 200, y: 150), "A drag moves the text")
+            h.close()
+        }
+
+        testRunner("Canvas - The spotlight tool selects a hole it is pressed in") {
+            let h = Harness()
+            let spot = FilterLayer(rects: [CGRect(x: 20, y: 20, width: 80, height: 80), CGRect(x: 200, y: 100, width: 100, height: 100)], filterMode: .spotlight)
+            h.doc.addLayer(spot)
+            h.doc.activeTool = .spotlight
+            let serial = h.doc.snapshotSerial
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 250, y: 150)))
+            assert(h.doc.activeTool == .select && h.doc.selectedLayerIDs == [spot.id] && spot.selectedRectIndex == 1)
+            assert(h.doc.snapshotSerial == serial, "Selecting a hole records no undo step")
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 250, y: 150)))
+            h.close()
+        }
+
+        testRunner("Canvas - The Select tool on empty canvas clears the selection") {
+            let h = Harness()
+            let rect = RectangleLayer(rect: CGRect(x: 100, y: 100, width: 50, height: 50))
+            h.doc.addLayer(rect)
+            h.doc.selectedLayerIDs = [rect.id]
+            h.click(CGPoint(x: 300, y: 250))
+            assert(h.doc.selectedLayerIDs.isEmpty && h.canvas.cropSelection == nil && h.doc.activeTool == .select)
+            h.close()
+        }
+    }
+
+    // MARK: - Drags
+
+    @MainActor
+    private static func runDragTests(_ testRunner: (String, () throws -> Void) -> Void) {
+        /// Presses with `tool` at `from`, drags to each point and returns the layer being drawn (the press stays down)
+        func drawing(_ h: Harness, _ tool: LayerType, from: CGPoint, to points: [CGPoint]) -> AnnotationLayer? {
+            h.doc.activeTool = tool
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, from))
+            for p in points {
+                h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, p))
+            }
+            return h.canvas.activeCreatingLayer
+        }
+
+        testRunner("Canvas - Drawn shapes follow the pointer") {
+            let h = Harness()
+            let start = CGPoint(x: 100, y: 100)
+            let rect = drawing(h, .rectangle, from: start, to: [CGPoint(x: 60, y: 140)]) as? RectangleLayer
+            assert(rect?.rect == CGRect(x: 60, y: 100, width: 40, height: 40))
+            h.canvas.handleEscapeKey()
+
+            let ellipse = drawing(h, .ellipse, from: start, to: [CGPoint(x: 60, y: 130)]) as? EllipseLayer
+            assert(ellipse.map { near($0.rect, CGRect(x: 60, y: 100, width: 40, height: 30)) } == true)
+            h.canvas.updateShiftState(true)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 60, y: 130)))
+            assert(ellipse.map { near($0.rect, CGRect(x: 60, y: 100, width: 40, height: 40)) } == true, "Shift draws a circle")
+            h.canvas.updateShiftState(false)
+            h.canvas.handleEscapeKey()
+
+            let blur = drawing(h, .blur, from: start, to: [CGPoint(x: 150, y: 80)]) as? FilterLayer
+            assert(blur?.rects == [CGRect(x: 100, y: 80, width: 50, height: 20)])
+            h.canvas.handleEscapeKey()
+
+            let dim = drawing(h, .dimension, from: start, to: [CGPoint(x: 180, y: 120)]) as? DimensionLayer
+            assert(dim?.end == CGPoint(x: 180, y: 120) && dim?.start == start)
+            h.canvas.handleEscapeKey()
+
+            let counter = drawing(h, .counter, from: start, to: []) as? CounterLayer
+            let box = counter?.getBoundingBox()
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 200, y: 200)))
+            assert(counter != nil && counter?.getBoundingBox() == box, "A counter keeps its place while dragging")
+            h.canvas.handleEscapeKey()
+            h.close()
+        }
+
+        testRunner("Canvas - Drawn lines snap with Shift; arrows keep the tail or the head") {
+            let h = Harness()
+            let start = CGPoint(x: 100, y: 100)
+            let line = drawing(h, .line, from: start, to: [CGPoint(x: 200, y: 110)]) as? LineLayer
+            assert(line?.end == CGPoint(x: 200, y: 110))
+            h.canvas.updateShiftState(true)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 200, y: 110)))
+            assert(line.map { near($0.end, CGPoint(x: 100 + hypot(CGFloat(100), CGFloat(10)), y: 100)) } == true, "Shift snaps to horizontal")
+            h.canvas.updateShiftState(false)
+            h.canvas.handleEscapeKey()
+
+            let arrow = drawing(h, .arrow, from: start, to: [CGPoint(x: 200, y: 150)]) as? ArrowLayer
+            assert(arrow?.start == start && arrow?.end == CGPoint(x: 200, y: 150) && arrow?.control == CGPoint(x: 150, y: 125))
+            h.canvas.handleEscapeKey()
+
+            let labelled = drawing(h, .arrowText, from: start, to: [CGPoint(x: 200, y: 150)]) as? ArrowLayer
+            assert(labelled?.end == start && labelled?.start == CGPoint(x: 200, y: 150), "Arrow + Text: the head stays at the press")
+            assert(labelled?.control == CGPoint(x: 150, y: 125))
+            h.canvas.handleEscapeKey()
+            h.close()
+        }
+
+        testRunner("Canvas - Freehand strokes skip points closer than 2 pt") {
+            let h = Harness()
+            let start = CGPoint(x: 10, y: 10)
+            let pen = drawing(h, .pen, from: start, to: [CGPoint(x: 11, y: 10), CGPoint(x: 13, y: 10)]) as? PenLayer
+            assert(pen?.points.count == 2 && pen?.points.last == CGPoint(x: 13, y: 10))
+            h.canvas.handleEscapeKey()
+            let highlighter = drawing(h, .highlighter, from: start, to: [CGPoint(x: 10, y: 11), CGPoint(x: 10, y: 20)]) as? HighlighterLayer
+            assert(highlighter?.points.count == 2 && highlighter?.points.last == CGPoint(x: 10, y: 20))
+            h.canvas.handleEscapeKey()
+            h.close()
+        }
+
+        testRunner("Canvas - Drawn callouts and text boxes follow the pointer") {
+            let h = Harness()
+            let callout = drawing(h, .callout, from: CGPoint(x: 200, y: 150), to: []) as? CalloutLayer
+            let origin = callout?.origin ?? .zero
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 220, y: 170)))
+            assert(callout.map { near($0.origin, CGPoint(x: origin.x + 20, y: origin.y + 20)) } == true, "The body keeps its grab offset")
+            h.canvas.handleEscapeKey()
+            let text = drawing(h, .text, from: CGPoint(x: 200, y: 150), to: [CGPoint(x: 230, y: 160)]) as? TextLayer
+            assert(text?.center == CGPoint(x: 230, y: 160))
+            h.canvas.handleEscapeKey()
+            h.close()
+        }
+
+        testRunner("Canvas - Space moves the shape being drawn") {
+            let h = Harness()
+            let rect = drawing(h, .rectangle, from: CGPoint(x: 50, y: 50), to: [CGPoint(x: 80, y: 80)]) as? RectangleLayer
+            h.canvas.keyDown(with: h.key(" ", 49))
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 90, y: 95)))
+            assert(rect?.rect == CGRect(x: 60, y: 65, width: 30, height: 30), "Moved by the drag step")
+            h.canvas.keyUp(with: NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: h.window.windowNumber,
+                                                  context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 100, y: 100)))
+            assert(rect?.rect == CGRect(x: 60, y: 65, width: 40, height: 35), "Drawing goes on from the moved start")
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 100, y: 100)))
+            assert(h.doc.layers.count == 1)
+            h.close()
+        }
+
+        testRunner("Canvas - Space moves the crop selection being drawn") {
+            let h = Harness()
+            h.canvas.mouseDown(with: h.mouse(.leftMouseDown, CGPoint(x: 50, y: 50)))
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 100, y: 100)))
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 150, y: 120)))
+            assert(h.canvas.cropSelection == CGRect(x: 50, y: 50, width: 100, height: 70))
+            h.canvas.keyDown(with: h.key(" ", 49))
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 160, y: 130)))
+            assert(h.canvas.cropSelection == CGRect(x: 60, y: 60, width: 100, height: 70))
+            h.canvas.keyUp(with: NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: h.window.windowNumber,
+                                                  context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!)
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 170, y: 140)))
+            assert(h.canvas.cropSelection == CGRect(x: 60, y: 60, width: 110, height: 80), "Drawing goes on from the moved corner")
+            h.canvas.mouseUp(with: h.mouse(.leftMouseUp, CGPoint(x: 170, y: 140)))
+            assert(h.canvas.cropSelection == CGRect(x: 60, y: 60, width: 110, height: 80))
+            h.close()
+        }
+
+        testRunner("Canvas - A drag with nothing under it repaints everything") {
+            let h = Harness()
+            var areas: [CGRect?] = []
+            h.canvas.onPartialRepaint = { areas.append($0) }
+            h.canvas.mouseDragged(with: h.mouse(.leftMouseDragged, CGPoint(x: 30, y: 30)))
+            assert(areas.count == 1 && areas[0] == nil)
+            h.close()
+        }
+    }
+
+    // MARK: - Zoom
+
+    @MainActor
+    private static func runZoomTests(_ testRunner: (String, () throws -> Void) -> Void) {
+        typealias V = EditorCanvasView
+        testRunner("Canvas - Wheel zoom factors") {
+            func deltas(_ precise: Bool, _ dy: CGFloat, _ sx: CGFloat, _ sy: CGFloat) -> V.WheelDeltas {
+                V.WheelDeltas(isPrecise: precise, deltaY: dy, scrollingDeltaX: sx, scrollingDeltaY: sy)
+            }
+            assert(V.wheelZoomFactor(deltas(true, 0, 0, 10)) == pow(1.008, 10), "Trackpad: smooth by the delta")
+            assert(V.wheelZoomFactor(deltas(true, 0, 5, 0)) == pow(1.008, 5), "Horizontal when there is no vertical scroll")
+            assert(V.wheelZoomFactor(deltas(false, 2, 0, 0)) == pow(1.15, 2), "Mouse wheel: 15% per line")
+            assert(V.wheelZoomFactor(deltas(false, 0, 0, 3)) == 1.15, "One step in the scroll direction")
+            assert(V.wheelZoomFactor(deltas(false, 0, 0, -3)) == pow(1.15, -1))
+            assert(V.wheelZoomFactor(deltas(false, 0, 7, 0)) == nil && V.wheelZoomFactor(deltas(true, 3, 0, 0)) == nil, "No scroll, no zoom")
+            assert(V.wheelDelta(deltas(true, 9, 1, 2)) == 2 && V.wheelDelta(deltas(false, 9, 1, 2)) == 9)
+            assert(V.firstNonZero(0, 4) == 4 && V.firstNonZero(3, 4) == 3)
+            assert(V.wheelSteps(deltas(false, -2, 0, 0), delta: -2) == -2 && V.wheelSteps(deltas(false, 0, 0, 0), delta: 5) == 1)
+
+            let clip = NSClipView(frame: NSRect(x: 0, y: 0, width: 100, height: 80))
+            assert(V.zoomAnchor(in: clip, at: NSPoint(x: 30, y: 20)) == NSPoint(x: 30, y: 20))
+            assert(V.zoomAnchor(in: clip, at: NSPoint(x: 300, y: 200)) == NSPoint(x: 50, y: 40), "Outside: the middle")
+        }
+
+        testRunner("Canvas - ⌘-scroll and pinch zoom a canvas in a plain scroll view") {
+            let doc = EditorDocument(image: makeImage())
+            let canvas = EditorCanvasView(document: doc)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+            sv.allowsMagnification = true
+            sv.minMagnification = 0.25
+            sv.maxMagnification = 4.0
+            sv.documentView = canvas
+            window.contentView = sv
+
+            canvas.scrollWheel(with: scrollEvent(lines: 1))
+            assert(abs(sv.magnification - 1.15) < 0.001 && canvas.zoomScale == sv.magnification, "One wheel line zooms in 15%")
+            canvas.scrollWheel(with: scrollEvent(lines: -1))
+            assert(abs(sv.magnification - 1.0) < 0.001, "and back out")
+            canvas.scrollWheel(with: scrollEvent(lines: 0))
+            assert(abs(sv.magnification - 1.0) < 0.001, "No scroll, no zoom")
+            canvas.scrollWheel(with: scrollEvent(lines: 1, command: false))
+            assert(abs(sv.magnification - 1.0) < 0.001, "Without ⌘ the wheel scrolls")
+            canvas.scrollWheel(with: scrollEvent(lines: 20, pixels: true))
+            assert(sv.magnification > 1.0, "Precise scrolling zooms smoothly")
+
+            sv.magnification = 1.0
+            canvas.magnify(with: MockPinch(delta: 0.5))
+            assert(abs(sv.magnification - 1.5) < 0.001 && canvas.zoomScale == sv.magnification)
+            canvas.magnify(with: MockPinch(delta: 0))
+            assert(abs(sv.magnification - 1.5) < 0.001, "No change")
+            sv.magnification = 4.0
+            canvas.magnify(with: MockPinch(delta: 0.5))
+            assert(sv.magnification == 4.0, "Kept within the maximum")
+
+            // Outside a scroll view the gesture goes up the responder chain
+            let loose = EditorCanvasView(document: doc)
+            loose.magnify(with: MockPinch(delta: 0.5))
+            assert(loose.zoomScale == 1.0)
+            window.close()
+        }
+    }
+
+    // MARK: - Editor plumbing, encoding, cursors
+
+    @MainActor
+    private static func runPlumbingTests(_ testRunner: (String, () throws -> Void) -> Void) {
+        testRunner("Canvas - Text editor notifications and commands reach only the current editor") {
+            let h = Harness()
+            let text = TextLayer(text: "Hi", center: CGPoint(x: 200, y: 150))
+            h.doc.addLayer(text)
+            h.canvas.beginCalloutEditing(text, isNew: false)
+            guard let editor = h.canvas.calloutEditor else {
+                throw NSError(domain: "CanvasTests", code: 11, userInfo: [NSLocalizedDescriptionKey: "Editing needs an editor"])
+            }
+            let stranger = CalloutTextView()
+            stranger.string = "Other"
+            h.canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: stranger))
+            h.canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: nil))
+            assert(text.text == "Hi", "Another editor's change is ignored")
+            editor.string = "Hi there"
+            h.canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: editor))
+            assert(text.text == "Hi there", "The layer follows the editor")
+
+            assert(!h.canvas.textView(stranger, doCommandBy: #selector(NSResponder.insertTab(_:))))
+            assert(h.canvas.textView(editor, doCommandBy: #selector(NSResponder.insertTab(_:))), "Tab is swallowed")
+            assert(h.canvas.textView(editor, doCommandBy: #selector(NSResponder.insertBacktab(_:))))
+            assert(!h.canvas.textView(editor, doCommandBy: #selector(NSResponder.moveLeft(_:))), "Other commands edit normally")
+            assert(h.canvas.isEditingCallout)
+            assert(h.canvas.textView(editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+            assert(!h.canvas.isEditingCallout, "Esc finishes editing")
+            h.close()
+        }
+
+        testRunner("Canvas - Undo while editing takes the session back") {
+            let h = Harness()
+            let text = TextLayer(text: "Old", center: CGPoint(x: 200, y: 150))
+            h.doc.addLayer(text)
+            h.canvas.beginCalloutEditing(text, isNew: false)
+            h.canvas.calloutEditor?.string = "Changed"
+            h.canvas.performUndo()
+            assert(!h.canvas.isEditingCallout && (h.doc.layers.first as? TextLayer)?.text == "Old", "A changed session is undone")
+
+            // A new, untouched text box is simply removed
+            let fresh = TextLayer(center: CGPoint(x: 100, y: 100))
+            let pre = h.doc.layers.map { $0.clone() }
+            h.doc.layers.append(fresh)
+            h.canvas.beginCalloutEditing(fresh, isNew: true, preSession: pre)
+            h.canvas.revertCalloutSession()
+            assert(h.doc.layers.count == 1 && !h.doc.layers.contains(where: { $0.id == fresh.id }))
+            // An unchanged existing one leaves the layers alone
+            guard let kept = h.doc.layers.first as? TextLayer else {
+                throw NSError(domain: "CanvasTests", code: 12, userInfo: [NSLocalizedDescriptionKey: "The text must remain"])
+            }
+            h.canvas.beginCalloutEditing(kept, isNew: false)
+            h.canvas.revertCalloutSession()
+            assert(h.doc.layers.count == 1 && kept.text == "Old")
+            h.canvas.revertCalloutSession() // no session: nothing happens
+
+            // Arrow + Text left empty: undo takes the arrow back too
+            h.doc.layers = []
+            h.doc.activeTool = .arrowText
+            h.drag([CGPoint(x: 200, y: 150), CGPoint(x: 250, y: 150), CGPoint(x: 300, y: 150)])
+            assert(h.canvas.isEditingCallout && h.doc.layers.count == 2)
+            h.canvas.performUndo()
+            assert(!h.canvas.isEditingCallout && h.doc.layers.isEmpty, "The arrow goes with its empty text")
+            h.close()
+        }
+
+        testRunner("Canvas - Composition encoding per format") {
+            let image = makeImage(width: 8, height: 8)
+            let png = EditorCanvasView.encode(image, format: .png)
+            assert(png.map { [UInt8]($0.prefix(4)) == [0x89, 0x50, 0x4E, 0x47] } == true, "PNG signature")
+            let jpeg = EditorCanvasView.encode(image, format: .jpeg)
+            assert(jpeg.map { [UInt8]($0.prefix(2)) == [0xFF, 0xD8] } == true, "JPEG signature")
+            assert((EditorCanvasView.encodingProperties(for: .jpeg)[.compressionFactor] as? Double) == 0.95)
+            assert(EditorCanvasView.encodingProperties(for: .png).isEmpty)
+        }
+
+        testRunner("Canvas - Callout editor key and scroll plumbing") {
+            assert(CalloutTextView.isPlainCommand([.command]) && CalloutTextView.isPlainCommand([.command, .shift]))
+            assert(!CalloutTextView.isPlainCommand([.command, .option]) && !CalloutTextView.isPlainCommand([.shift]))
+            assert(CalloutTextView.undoCommand(isShift: false) == .revertSession && CalloutTextView.undoCommand(isShift: true) == CalloutTextView.EditCommand.none)
+            assert(CalloutTextView.plainEditCommand(key: "v", isShift: false) == .paste && CalloutTextView.plainEditCommand(key: "v", isShift: true) == nil)
+
+            // Built on a container from another text stack, or on a bare container
+            let storage = NSTextStorage(string: "abc")
+            let manager = NSLayoutManager()
+            storage.addLayoutManager(manager)
+            let container = NSTextContainer(size: NSSize(width: 100, height: 100))
+            manager.addTextContainer(container)
+            let shared = CalloutTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 40), textContainer: container)
+            assert(shared.string == "abc", "Shows the shared storage")
+            let bare = CalloutTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 40), textContainer: NSTextContainer(size: NSSize(width: 100, height: 100)))
+            assert(bare.frame.width == 100)
+
+            // ⌘-scroll outside an editor panel does nothing; plain scrolling goes to the text view
+            let editor = CalloutTextView()
+            editor.scrollWheel(with: scrollEvent(lines: 1))
+            editor.scrollWheel(with: scrollEvent(lines: 1, command: false))
+            assert(editor.string.isEmpty)
+        }
+
+        testRunner("Canvas - Cursor images draw their arrows") {
+            func drawn(_ image: NSImage) -> NSBitmapImageRep {
+                let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(image.size.width), pixelsHigh: Int(image.size.height),
+                                           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                           bytesPerRow: 0, bitsPerPixel: 0)!
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                image.draw(in: NSRect(origin: .zero, size: image.size))
+                NSGraphicsContext.restoreGraphicsState()
+                return rep
+            }
+            func opaquePixels(_ rep: NSBitmapImageRep) -> Int {
+                var count = 0
+                for y in 0..<rep.pixelsHigh {
+                    for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 {
+                        count += 1
+                    }
+                }
+                return count
+            }
+            assert(opaquePixels(drawn(NSCursor.ufoPointer.image)) > 20, "The pointer is drawn")
+            let move = drawn(NSCursor.sleekMove.image)
+            assert(opaquePixels(move) > 20, "The move arrows are drawn")
+            assert((move.colorAt(x: 20, y: 14)?.alphaComponent ?? 0) > 0.5, "An arm reaches right of the center")
+            assert((move.colorAt(x: 2, y: 2)?.alphaComponent ?? 1) == 0, "Corners stay clear")
         }
     }
 }
