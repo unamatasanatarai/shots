@@ -213,13 +213,81 @@ public final class ArrowLayer: AnnotationLayer {
         let dx = end.x - start.x
         let dy = end.y - start.y
         let totalDistSq = dx * dx + dy * dy
-        guard totalDistSq > 16.0 else {
+        // Too short to draw, or a non-finite length (the arc length check)
+        let arcLength = totalDistSq > 16.0 ? approximateArcLength() : 0.0
+        guard arcLength > 4.0 else {
             let empty = CGMutablePath()
             _cachedPath = empty
             return empty
         }
 
-        // 1. Calculate approximate arc length along quadratic Bezier curve
+        let dims = ArrowDimensions(arcLength: arcLength, strokeWidth: strokeWidth, biDirectional: headType == .biDirectional)
+        let path = headType == .biDirectional ? biDirectionalPath(dims) : singleHeadPath(dims)
+        _cachedPath = path
+        return path
+    }
+
+    /// Arrowhead and shaft sizes for a given curve length and stroke width
+    struct ArrowDimensions {
+        let arcLength: CGFloat
+        let headLength: CGFloat
+        let headWidth: CGFloat
+        let shaftStartWidth: CGFloat
+        let shaftEndWidth: CGFloat
+
+        init(arcLength: CGFloat, strokeWidth: CGFloat, biDirectional: Bool) {
+            let scale = max(0.5, strokeWidth / 4.0)
+            let maxHeadLength: CGFloat = 43.0 * scale
+
+            // Head length smoothly scales with arrow length up to maxHeadLength
+            let targetHeadLength = min(
+                maxHeadLength,
+                max(8.0 * scale, maxHeadLength * (1.0 - exp(-pow(arcLength / (90.0 * scale), 0.7))))
+            )
+            let maxHeadRatio: CGFloat = biDirectional ? 0.35 : 0.38
+            let headLength = min(arcLength * maxHeadRatio, targetHeadLength)
+            self.arcLength = arcLength
+            self.headLength = headLength
+            // Equilateral triangle arrowhead (apex angle ≈ 60 degrees, base ≈ 1.16 * L)
+            self.headWidth = headLength * 1.16
+
+            // Shaft end width at arrowhead base
+            let shaftEndWidth = max(3.0 * scale, headLength * 0.38)
+            self.shaftEndWidth = shaftEndWidth
+            // Shaft start width at tail (gentle taper for short arrows, reaching ~53% on long arrows)
+            let taperFactor = min(0.85, max(0.53, 0.85 - 0.32 * min(1.0, arcLength / 350.0)))
+            self.shaftStartWidth = biDirectional ? shaftEndWidth : max(2.5 * scale, shaftEndWidth * taperFactor)
+        }
+    }
+
+    /// The four corners where an arrowhead meets the shaft: barbs (head width) and shaft edges (shaft end width)
+    private struct HeadBase {
+        let leftBarb: CGPoint
+        let rightBarb: CGPoint
+        let shaftLeft: CGPoint
+        let shaftRight: CGPoint
+
+        /// The head base `headLength` back from `tip` along the unit direction `t` (pointing at the tip)
+        init(tip: CGPoint, tangent t: CGPoint, dims: ArrowDimensions) {
+            let normal = CGPoint(x: -t.y, y: t.x)
+            let center = CGPoint(x: tip.x - t.x * dims.headLength, y: tip.y - t.y * dims.headLength)
+            let halfHeadW = dims.headWidth / 2.0
+            let halfEndW = dims.shaftEndWidth / 2.0
+            leftBarb = CGPoint(x: center.x + normal.x * halfHeadW, y: center.y + normal.y * halfHeadW)
+            rightBarb = CGPoint(x: center.x - normal.x * halfHeadW, y: center.y - normal.y * halfHeadW)
+            shaftLeft = CGPoint(x: center.x + normal.x * halfEndW, y: center.y + normal.y * halfEndW)
+            shaftRight = CGPoint(x: center.x - normal.x * halfEndW, y: center.y - normal.y * halfEndW)
+        }
+    }
+
+    /// Unit tangent of the curve at `t`
+    private func unitTangent(at t: CGFloat) -> CGPoint {
+        let angle = tangentAt(t: t)
+        return CGPoint(x: cos(angle), y: sin(angle))
+    }
+
+    /// Approximate arc length along the quadratic Bezier curve
+    private func approximateArcLength() -> CGFloat {
         let sampleSteps = 32
         var arcLength: CGFloat = 0.0
         var prevPt = start
@@ -229,162 +297,110 @@ public final class ArrowLayer: AnnotationLayer {
             arcLength += hypot(pt.x - prevPt.x, pt.y - prevPt.y)
             prevPt = pt
         }
+        return arcLength
+    }
 
-        guard arcLength > 4.0 else {
-            let empty = CGMutablePath()
-            _cachedPath = empty
-            return empty
+    /// The right and left shaft edges between `tStart` and `tEnd`: the given end points plus 23 samples
+    /// between them, `width(frac)` wide at fraction `frac` of the way
+    private func shaftEdges(
+        tStart: CGFloat, tEnd: CGFloat,
+        from startEdge: (right: CGPoint, left: CGPoint), to endEdge: (right: CGPoint, left: CGPoint),
+        width: (CGFloat) -> CGFloat
+    ) -> (right: [CGPoint], left: [CGPoint]) {
+        let shaftSteps = 24
+        var rightShaftPts: [CGPoint] = [startEdge.right]
+        var leftShaftPts: [CGPoint] = [startEdge.left]
+        rightShaftPts.reserveCapacity(shaftSteps + 1)
+        leftShaftPts.reserveCapacity(shaftSteps + 1)
+
+        for i in 1..<shaftSteps {
+            let frac = CGFloat(i) / CGFloat(shaftSteps)
+            let t = tStart + (tEnd - tStart) * frac
+            let pt = pointOnCurve(t: t)
+            let tan = tangentAt(t: t)
+            let nx = -sin(tan)
+            let ny = cos(tan)
+
+            let h = width(frac) / 2.0
+            rightShaftPts.append(CGPoint(x: pt.x - nx * h, y: pt.y - ny * h))
+            leftShaftPts.append(CGPoint(x: pt.x + nx * h, y: pt.y + ny * h))
         }
+        rightShaftPts.append(endEdge.right)
+        leftShaftPts.append(endEdge.left)
+        return (rightShaftPts, leftShaftPts)
+    }
 
-        let scale = max(0.5, strokeWidth / 4.0)
-        let maxHeadLength: CGFloat = 43.0 * scale
+    /// Bidirectional: arrowhead at start and arrowhead at end, the shaft narrowest in the middle
+    private func biDirectionalPath(_ dims: ArrowDimensions) -> CGPath {
+        let endHead = HeadBase(tip: end, tangent: unitTangent(at: 1.0), dims: dims)
+        let startTan = unitTangent(at: 0.0)
+        let startHead = HeadBase(tip: start, tangent: CGPoint(x: -startTan.x, y: -startTan.y), dims: dims)
+        // Seen from the start tip, its left and right swap
+        let shaftLeftStart = startHead.shaftRight
+        let shaftRightStart = startHead.shaftLeft
 
-        // Head length smoothly scales with arrow length up to maxHeadLength
-        let targetHeadLength = min(
-            maxHeadLength,
-            max(8.0 * scale, maxHeadLength * (1.0 - exp(-pow(arcLength / (90.0 * scale), 0.7))))
-        )
-        let isBiDirectional = (headType == .biDirectional)
-        let maxHeadRatio: CGFloat = isBiDirectional ? 0.35 : 0.38
-        let headLength = min(arcLength * maxHeadRatio, targetHeadLength)
-        // Equilateral triangle arrowhead (apex angle ≈ 60 degrees, base ≈ 1.16 * L)
-        let headWidth = headLength * 1.16
-
-        // Shaft end width at arrowhead base
-        let shaftEndWidth = max(3.0 * scale, headLength * 0.38)
-        // Shaft start width at tail (gentle taper for short arrows, reaching ~53% on long arrows)
-        let taperFactor = min(0.85, max(0.53, 0.85 - 0.32 * min(1.0, arcLength / 350.0)))
-        let shaftStartWidth = isBiDirectional ? shaftEndWidth : max(2.5 * scale, shaftEndWidth * taperFactor)
-
-        // Tangent and normal at end (t = 1.0)
-        let endTanAngle = tangentAt(t: 1.0)
-        let txEnd = cos(endTanAngle)
-        let tyEnd = sin(endTanAngle)
-        let nxEnd = -tyEnd
-        let nyEnd = txEnd
-
-        // Arrowhead base center at end:
-        let headBaseCenter = CGPoint(
-            x: end.x - txEnd * headLength,
-            y: end.y - tyEnd * headLength
-        )
-
-        let halfHeadW = headWidth / 2.0
-        let leftBarb = CGPoint(x: headBaseCenter.x + nxEnd * halfHeadW, y: headBaseCenter.y + nyEnd * halfHeadW)
-        let rightBarb = CGPoint(x: headBaseCenter.x - nxEnd * halfHeadW, y: headBaseCenter.y - nyEnd * halfHeadW)
-
-        let halfEndW = shaftEndWidth / 2.0
-        let shaftRightEnd = CGPoint(x: headBaseCenter.x - nxEnd * halfEndW, y: headBaseCenter.y - nyEnd * halfEndW)
-        let shaftLeftEnd = CGPoint(x: headBaseCenter.x + nxEnd * halfEndW, y: headBaseCenter.y + nyEnd * halfEndW)
-
-        // Tangent and normal at start (t = 0.0)
-        let startTanAngle = tangentAt(t: 0.0)
-        let txStart = cos(startTanAngle)
-        let tyStart = sin(startTanAngle)
-        let nxStart = -tyStart
-        let nyStart = txStart
+        let tHeadStart = min(0.40, dims.headLength / dims.arcLength)
+        let tHeadEnd = max(tHeadStart + 0.05, 1.0 - (dims.headLength / dims.arcLength))
+        let edges = shaftEdges(
+            tStart: tHeadStart, tEnd: tHeadEnd,
+            from: (shaftRightStart, shaftLeftStart), to: (endHead.shaftRight, endHead.shaftLeft)
+        ) { frac in
+            let u = abs(frac - 0.5) * 2.0
+            return dims.shaftStartWidth * 0.7 + (dims.shaftEndWidth - dims.shaftStartWidth * 0.7) * u
+        }
 
         let path = CGMutablePath()
+        path.move(to: endHead.rightBarb)
+        path.addLine(to: end)
+        path.addLine(to: endHead.leftBarb)
+        path.addLine(to: endHead.shaftLeft)
+        for pt in edges.left.dropLast().reversed() {
+            path.addLine(to: pt)
+        }
+        path.addLine(to: shaftLeftStart)
+        path.addLine(to: startHead.rightBarb)
+        path.addLine(to: start)
+        path.addLine(to: startHead.leftBarb)
+        path.addLine(to: shaftRightStart)
+        for pt in edges.right.dropFirst() {
+            path.addLine(to: pt)
+        }
+        path.addLine(to: endHead.shaftRight)
+        path.closeSubpath()
+        return path
+    }
 
-        if isBiDirectional {
-            // Bidirectional: Arrowhead at start and arrowhead at end
-            let startHeadBaseCenter = CGPoint(
-                x: start.x + txStart * headLength,
-                y: start.y + tyStart * headLength
-            )
-            let startLeftBarb = CGPoint(x: startHeadBaseCenter.x + nxStart * halfHeadW, y: startHeadBaseCenter.y + nyStart * halfHeadW)
-            let startRightBarb = CGPoint(x: startHeadBaseCenter.x - nxStart * halfHeadW, y: startHeadBaseCenter.y - nyStart * halfHeadW)
-            let shaftLeftStart = CGPoint(x: startHeadBaseCenter.x + nxStart * halfEndW, y: startHeadBaseCenter.y + nyStart * halfEndW)
-            let shaftRightStart = CGPoint(x: startHeadBaseCenter.x - nxStart * halfEndW, y: startHeadBaseCenter.y - nyStart * halfEndW)
+    /// Standard/Filled: flat tail at start, arrowhead at end, the shaft widening toward the head
+    private func singleHeadPath(_ dims: ArrowDimensions) -> CGPath {
+        let endHead = HeadBase(tip: end, tangent: unitTangent(at: 1.0), dims: dims)
+        let startTan = unitTangent(at: 0.0)
+        let halfStartW = dims.shaftStartWidth / 2.0
+        // Normal at start: (-ty, tx)
+        let shaftRightStart = CGPoint(x: start.x + startTan.y * halfStartW, y: start.y - startTan.x * halfStartW)
+        let shaftLeftStart = CGPoint(x: start.x - startTan.y * halfStartW, y: start.y + startTan.x * halfStartW)
 
-            let tHeadStart = min(0.40, headLength / arcLength)
-            let tHeadEnd = max(tHeadStart + 0.05, 1.0 - (headLength / arcLength))
-
-            let shaftSteps = 24
-            var rightShaftPts: [CGPoint] = [shaftRightStart]
-            var leftShaftPts: [CGPoint] = [shaftLeftStart]
-            rightShaftPts.reserveCapacity(shaftSteps + 1)
-            leftShaftPts.reserveCapacity(shaftSteps + 1)
-
-            for i in 1..<shaftSteps {
-                let frac = CGFloat(i) / CGFloat(shaftSteps)
-                let t = tHeadStart + (tHeadEnd - tHeadStart) * frac
-                let pt = pointOnCurve(t: t)
-                let tan = tangentAt(t: t)
-                let nx = -sin(tan)
-                let ny = cos(tan)
-
-                let u = abs(frac - 0.5) * 2.0
-                let w = shaftStartWidth * 0.7 + (shaftEndWidth - shaftStartWidth * 0.7) * u
-                let h = w / 2.0
-                rightShaftPts.append(CGPoint(x: pt.x - nx * h, y: pt.y - ny * h))
-                leftShaftPts.append(CGPoint(x: pt.x + nx * h, y: pt.y + ny * h))
-            }
-            rightShaftPts.append(shaftRightEnd)
-            leftShaftPts.append(shaftLeftEnd)
-
-            path.move(to: rightBarb)
-            path.addLine(to: end)
-            path.addLine(to: leftBarb)
-            path.addLine(to: shaftLeftEnd)
-            for pt in leftShaftPts.dropLast().reversed() {
-                path.addLine(to: pt)
-            }
-            path.addLine(to: shaftLeftStart)
-            path.addLine(to: startLeftBarb)
-            path.addLine(to: start)
-            path.addLine(to: startRightBarb)
-            path.addLine(to: shaftRightStart)
-            for pt in rightShaftPts.dropFirst() {
-                path.addLine(to: pt)
-            }
-            path.addLine(to: shaftRightEnd)
-            path.closeSubpath()
-        } else {
-            // Standard/Filled: Flat tail at start, arrowhead at end
-            let halfStartW = shaftStartWidth / 2.0
-            let shaftRightStart = CGPoint(x: start.x - nxStart * halfStartW, y: start.y - nyStart * halfStartW)
-            let shaftLeftStart = CGPoint(x: start.x + nxStart * halfStartW, y: start.y + nyStart * halfStartW)
-
-            let tEnd = max(0.05, 1.0 - (headLength / arcLength))
-            let shaftSteps = 24
-            var rightShaftPts: [CGPoint] = [shaftRightStart]
-            var leftShaftPts: [CGPoint] = [shaftLeftStart]
-            rightShaftPts.reserveCapacity(shaftSteps + 1)
-            leftShaftPts.reserveCapacity(shaftSteps + 1)
-
-            for i in 1..<shaftSteps {
-                let frac = CGFloat(i) / CGFloat(shaftSteps)
-                let t = frac * tEnd
-                let pt = pointOnCurve(t: t)
-                let tan = tangentAt(t: t)
-                let nx = -sin(tan)
-                let ny = cos(tan)
-
-                let w = shaftStartWidth + (shaftEndWidth - shaftStartWidth) * frac
-                let h = w / 2.0
-                rightShaftPts.append(CGPoint(x: pt.x - nx * h, y: pt.y - ny * h))
-                leftShaftPts.append(CGPoint(x: pt.x + nx * h, y: pt.y + ny * h))
-            }
-            rightShaftPts.append(shaftRightEnd)
-            leftShaftPts.append(shaftLeftEnd)
-
-            path.move(to: shaftRightStart)
-            for pt in rightShaftPts.dropFirst() {
-                path.addLine(to: pt)
-            }
-            path.addLine(to: rightBarb)
-            path.addLine(to: end)
-            path.addLine(to: leftBarb)
-            path.addLine(to: shaftLeftEnd)
-            for pt in leftShaftPts.dropLast().reversed() {
-                path.addLine(to: pt)
-            }
-            // Flat butt cap at tail connects shaftLeftStart back to shaftRightStart
-            path.closeSubpath()
+        let tEnd = max(0.05, 1.0 - (dims.headLength / dims.arcLength))
+        let edges = shaftEdges(
+            tStart: 0.0, tEnd: tEnd,
+            from: (shaftRightStart, shaftLeftStart), to: (endHead.shaftRight, endHead.shaftLeft)
+        ) { frac in
+            dims.shaftStartWidth + (dims.shaftEndWidth - dims.shaftStartWidth) * frac
         }
 
-        _cachedPath = path
+        let path = CGMutablePath()
+        path.move(to: shaftRightStart)
+        for pt in edges.right.dropFirst() {
+            path.addLine(to: pt)
+        }
+        path.addLine(to: endHead.rightBarb)
+        path.addLine(to: end)
+        path.addLine(to: endHead.leftBarb)
+        path.addLine(to: endHead.shaftLeft)
+        for pt in edges.left.dropLast().reversed() {
+            path.addLine(to: pt)
+        }
+        // Flat butt cap at tail connects shaftLeftStart back to shaftRightStart
+        path.closeSubpath()
         return path
     }
 

@@ -110,27 +110,25 @@ public final class FastColor {
     }
 
     public static func parseRGB(from hex: String) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        guard let val = hexValue24(hex) else { return (1.0, 0.2, 0.2) }
+        let r = CGFloat((val >> 16) & 0xFF) / 255.0
+        let g = CGFloat((val >> 8) & 0xFF) / 255.0
+        let b = CGFloat(val & 0xFF) / 255.0
+        return (r, g, b)
+    }
+
+    /// The 24-bit value of the first six hex digits after an optional '#'; nil when fewer than six lead the string
+    static func hexValue24(_ hex: String) -> UInt32? {
         let utf8 = hex.utf8
-        var startIndex = utf8.startIndex
-        if let first = utf8.first, first == 35 { // '#'
-            startIndex = utf8.index(after: startIndex)
-        }
+        let digits = utf8.first == 35 ? utf8.dropFirst() : utf8.dropFirst(0) // '#'
         var val: UInt32 = 0
         var count = 0
-        var curr = startIndex
-        while curr < utf8.endIndex && count < 6 {
-            guard let nibble = hexNibble(utf8[curr]) else { break }
+        for byte in digits.prefix(6) {
+            guard let nibble = hexNibble(byte) else { return nil }
             val = (val << 4) | nibble
             count += 1
-            curr = utf8.index(after: curr)
         }
-        if count == 6 {
-            let r = CGFloat((val >> 16) & 0xFF) / 255.0
-            let g = CGFloat((val >> 8) & 0xFF) / 255.0
-            let b = CGFloat(val & 0xFF) / 255.0
-            return (r, g, b)
-        }
-        return (1.0, 0.2, 0.2)
+        return count == 6 ? val : nil
     }
 
     public func cgColor(hex: String, alpha: CGFloat = 1.0) -> CGColor {
@@ -197,4 +195,15 @@ func nearestHandle(_ handles: [CGPoint], to point: CGPoint, radius: CGFloat) -> 
         if d <= radius * radius, d < (best?.distSq ?? .infinity) { best = (i, d) }
     }
     return best?.index
+}
+
+/// True when `point` lies on the border band of `rect` (`catchment` points either side of its outline). A rect
+/// too small to have a hollow center counts as a whole, so tiny shapes stay grabbable
+func ringContains(_ rect: CGRect, point: CGPoint, catchment: CGFloat) -> Bool {
+    let outer = rect.standardized.insetBy(dx: -catchment, dy: -catchment)
+    let inner = rect.standardized.insetBy(dx: catchment, dy: catchment)
+    if inner.width <= 0 || inner.height <= 0 {
+        return outer.contains(point)
+    }
+    return outer.contains(point) && !inner.contains(point)
 }

@@ -56,12 +56,23 @@ public final class DimensionLayer: AnnotationLayer {
         let mid = CGPoint(x: (start.x + end.x) / 2.0, y: (start.y + end.y) / 2.0)
         let centered = CGRect(x: mid.x - pill.width / 2.0, y: mid.y - pill.height / 2.0, width: pill.width, height: pill.height)
         // The badge's extent along the ruler's direction, plus room to see both end ticks
-        let ux = length > 0.001 ? abs(dx) / length : 1.0
-        let uy = length > 0.001 ? abs(dy) / length : 0.0
-        let extentAlong = ux * pill.width + uy * pill.height
+        let u = absoluteDirection(dx: dx, dy: dy, length: length)
+        let extentAlong = u.x * pill.width + u.y * pill.height
         let tickRoom: CGFloat = 2.0 * 6.0
         guard length < extentAlong + tickRoom else { return centered }
+        return besideRuler(sideCandidates(pill: pill, start: start, end: end, centered: centered), within: bounds)
+    }
 
+    /// |dx|, |dy| over the ruler length: the unit direction folded into the first quadrant (horizontal when degenerate)
+    static func absoluteDirection(dx: CGFloat, dy: CGFloat, length: CGFloat) -> CGPoint {
+        guard length > 0.001 else { return CGPoint(x: 1.0, y: 0.0) }
+        return CGPoint(x: abs(dx) / length, y: abs(dy) / length)
+    }
+
+    /// The badge rects beside the ruler in order of preference, each flagged true when it sits above or below
+    /// (and slides along x) rather than right or left (sliding along y)
+    static func sideCandidates(pill: CGSize, start: CGPoint, end: CGPoint, centered: CGRect) -> [(CGRect, Bool)] {
+        let dx = end.x - start.x, dy = end.y - start.y
         let clearance = tickHalfLength + 4.0
         let line = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(dx), height: abs(dy))
         // Canvas y grows downward
@@ -70,9 +81,14 @@ public final class DimensionLayer: AnnotationLayer {
         let right = CGRect(x: line.maxX + clearance, y: centered.minY, width: pill.width, height: pill.height)
         let left = CGRect(x: line.minX - clearance - pill.width, y: centered.minY, width: pill.width, height: pill.height)
         let horizontal = abs(dx) >= abs(dy)
-        let order: [(CGRect, Bool)] = horizontal
+        return horizontal
             ? [(top, true), (bottom, true), (right, false), (left, false)]
             : [(right, false), (left, false), (top, true), (bottom, true)]
+    }
+
+    /// The first candidate that fits inside `bounds` after sliding along its side, else the one showing the
+    /// most of the label; the first candidate as is without bounds
+    static func besideRuler(_ order: [(CGRect, Bool)], within bounds: CGRect?) -> CGRect {
         guard let bounds = bounds, !bounds.isEmpty else { return order[0].0 }
 
         // Slide along the side (x for above/below, y for left/right) to stay inside the image
