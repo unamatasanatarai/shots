@@ -7,6 +7,8 @@ public struct LastCaptureRecord: Equatable {
         case region(rect: NSRect, screenFrame: NSRect, displayID: CGDirectDisplayID)
         case scrolling(rect: NSRect, screenFrame: NSRect, displayID: CGDirectDisplayID)
         case ocr(rect: NSRect, screenFrame: NSRect, displayID: CGDirectDisplayID)
+        /// A single window picked by clicking during area (isOCR false) or OCR (isOCR true) selection
+        case window(windowID: CGWindowID, screenFrame: NSRect, isOCR: Bool)
     }
 
     public let mode: Mode
@@ -184,7 +186,8 @@ public final class CaptureManager {
                 switch last.mode {
                 case .fullscreen:
                     return CaptureService.shared.activeScreen() ?? NSScreen.main
-                case .region(_, let screenFrame, _), .scrolling(_, let screenFrame, _), .ocr(_, let screenFrame, _):
+                case .region(_, let screenFrame, _), .scrolling(_, let screenFrame, _), .ocr(_, let screenFrame, _),
+                     .window(_, let screenFrame, _):
                     return NSScreen.screens.first { $0.frame == screenFrame } ?? NSScreen.main
                 }
             }()
@@ -234,22 +237,41 @@ public final class CaptureManager {
                 ocrCompletion?(nil)
                 return
             }
-            Self.ocrGeneration += 1
-            let generation = Self.ocrGeneration
-            RecognitionService.shared.recognizeUnifiedAsync(in: image) { result in
-                switch result {
-                case .success(let item):
-                    // A slower, older recognition must not overwrite the clipboard after a newer one
-                    if let recognized = item, generation == Self.ocrGeneration {
-                        RecognitionService.shared.copyPayloadToPasteboard(recognized)
-                        OCRNotificationController.shared.show(snippet: recognized.payload)
-                        NSLog("Repeated OCR Recognition succeeded (%@): %@", recognized.type.rawValue, recognized.payload)
-                    }
-                    ocrCompletion?(item)
-                case .failure(let err):
-                    NSLog("Repeated OCR Recognition error: %@", err.localizedDescription)
-                    ocrCompletion?(nil)
+            recognizeRepeated(image, ocrCompletion: ocrCompletion)
+
+        case .window(let windowID, _, let isOCR):
+            // No full-display fallback: the window may have been closed since the original capture
+            guard let image = isOCR
+                    ? CaptureService.shared.captureWindow(windowID)
+                    : CaptureService.shared.captureWindowWithCursor(windowID, includeCursor: AppSettings.shared.includeCursor) else {
+                NSLog("Window %u is no longer available for repeated capture", windowID)
+                if isOCR { ocrCompletion?(nil) }
+                return
+            }
+            if isOCR {
+                recognizeRepeated(image, ocrCompletion: ocrCompletion)
+            } else {
+                processCapturedImage(image)
+            }
+        }
+    }
+
+    private func recognizeRepeated(_ image: CGImage, ocrCompletion: ((RecognitionItem?) -> Void)?) {
+        Self.ocrGeneration += 1
+        let generation = Self.ocrGeneration
+        RecognitionService.shared.recognizeUnifiedAsync(in: image) { result in
+            switch result {
+            case .success(let item):
+                // A slower, older recognition must not overwrite the clipboard after a newer one
+                if let recognized = item, generation == Self.ocrGeneration {
+                    RecognitionService.shared.copyPayloadToPasteboard(recognized)
+                    OCRNotificationController.shared.show(snippet: recognized.payload)
+                    NSLog("Repeated OCR Recognition succeeded (%@): %@", recognized.type.rawValue, recognized.payload)
                 }
+                ocrCompletion?(item)
+            case .failure(let err):
+                NSLog("Repeated OCR Recognition error: %@", err.localizedDescription)
+                ocrCompletion?(nil)
             }
         }
     }

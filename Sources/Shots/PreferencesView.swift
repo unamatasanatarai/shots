@@ -633,6 +633,32 @@ private struct CaptureTab: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+
+                Divider().padding(.horizontal, 12)
+
+                HStack(spacing: 10) {
+                    Image(systemName: "macwindow")
+                        .foregroundColor(.secondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Full-display click modifier")
+                            .font(.system(size: 13))
+                        Text("Click captures the window under the cursor; hold this key to capture the whole display")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Picker("", selection: $settings.fullDisplayClickModifier) {
+                        ForEach(FullDisplayClickModifier.allCases) { modifier in
+                            Text(modifier.symbol).tag(modifier)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
             .background(Color(NSColor.controlBackgroundColor))
             .cornerRadius(10)

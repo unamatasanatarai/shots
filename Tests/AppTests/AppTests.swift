@@ -305,6 +305,58 @@ public struct AppTests {
             assert(correctCrop!.width == 3840 && correctCrop!.height == 2160, "Full display crop should match display image dimensions")
         }
 
+        // MARK: - Window Click Capture Suite
+        testRunner("Window Click Capture - Hit Testing, Click Threshold & Modifier Setting") {
+            func entry(_ id: Int, pid: Int, layer: Int = 0, alpha: Double = 1, _ rect: CGRect) -> [String: Any] {
+                [
+                    kCGWindowNumber as String: id,
+                    kCGWindowOwnerPID as String: pid,
+                    kCGWindowLayer as String: layer,
+                    kCGWindowAlpha as String: alpha,
+                    kCGWindowBounds as String: rect.dictionaryRepresentation as NSDictionary
+                ]
+            }
+            let list: [[String: Any]] = [
+                entry(1, pid: 42, CGRect(x: 0, y: 0, width: 4000, height: 3000)),            // own overlay
+                entry(2, pid: 7, layer: 25, CGRect(x: 0, y: 0, width: 1440, height: 24)),    // menu bar
+                entry(3, pid: 7, alpha: 0, CGRect(x: 100, y: 100, width: 300, height: 300)), // invisible
+                entry(4, pid: 8, CGRect(x: 200, y: 200, width: 400, height: 300)),           // front window
+                entry(5, pid: 9, CGRect(x: 100, y: 100, width: 800, height: 600))            // back window
+            ]
+            let windows = CaptureService.windows(fromWindowList: list, excludingPID: 42)
+            assert(windows.map(\.id) == [4, 5], "Only visible layer-0 windows of other apps are kept, front to back")
+            assert(CaptureService.window(at: CGPoint(x: 250, y: 250), in: windows)?.id == 4, "Frontmost window under the point wins")
+            assert(CaptureService.window(at: CGPoint(x: 150, y: 150), in: windows)?.id == 5, "Point outside the front window hits the one behind")
+            assert(CaptureService.window(at: CGPoint(x: 1000, y: 1000), in: windows) == nil, "Empty desktop hits no window")
+
+            assert(!RegionSelectionCoordinator.isRegionSelection(CGPoint(x: 10, y: 10), CGPoint(x: 13, y: 14)), "A tiny drag is a click")
+            assert(!RegionSelectionCoordinator.isRegionSelection(CGPoint(x: 10, y: 10), CGPoint(x: 200, y: 12)), "A drag thin in one dimension is a click")
+            assert(RegionSelectionCoordinator.isRegionSelection(CGPoint(x: 10, y: 10), CGPoint(x: 16, y: 16)), "A 6x6 drag is a region")
+
+            let suite = "com.test.shots.\(UUID().uuidString)"
+            guard let testDefaults = UserDefaults(suiteName: suite) else {
+                assertionFailure("Failed to allocate test UserDefaults")
+                return
+            }
+            defer { testDefaults.removePersistentDomain(forName: suite) }
+            let settings = AppSettings(defaults: testDefaults)
+            assert(settings.fullDisplayClickModifier == .option, "Full-display click modifier defaults to Option")
+            settings.fullDisplayClickModifier = .command
+            assert(testDefaults.string(forKey: AppSettings.Keys.fullDisplayClickModifier) == "command", "Modifier is persisted")
+            assert(AppSettings(defaults: testDefaults).fullDisplayClickModifier == .command, "Modifier is restored on launch")
+            testDefaults.set("bogus", forKey: AppSettings.Keys.fullDisplayClickModifier)
+            assert(AppSettings(defaults: testDefaults).fullDisplayClickModifier == .option, "An invalid stored value falls back to Option")
+            assert(FullDisplayClickModifier.shift.cgFlag == .maskShift && FullDisplayClickModifier.control.cgFlag == .maskControl,
+                   "Modifiers map to their CGEventFlags")
+
+            let record = LastCaptureRecord(mode: .window(windowID: 77, screenFrame: .zero, isOCR: true))
+            if case .window(let id, _, let isOCR) = record.mode {
+                assert(id == 77 && isOCR, "Window record keeps its window ID and OCR flag")
+            } else {
+                assertionFailure("Window record must round-trip")
+            }
+        }
+
         // MARK: - Cursor Capture Suite
         testRunner("Cursor Capture - Compositing Engine & Settings") {
             let settings = AppSettings.shared

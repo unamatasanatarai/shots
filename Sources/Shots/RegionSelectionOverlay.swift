@@ -81,6 +81,16 @@ public final class RegionSelectionCoordinator {
     private var liveIsDragging = false
     private var isCursorHidden = false
 
+    /// Click-to-capture-window state (area and OCR modes). Windows are listed front to back in CG space.
+    private var sessionWindows: [CaptureService.WindowInfo] = []
+    private var sessionWindowsFetchedAt: TimeInterval = 0
+    private static let windowListRefreshInterval: TimeInterval = 0.25
+    /// Modifier that turns a click into a full-display capture, read from settings at session start
+    private var fullDisplayModifier: CGEventFlags = .maskAlternate
+    private var isFullDisplayModifierHeld = false
+    /// A selection smaller than this (in either dimension) counts as a click
+    static let minimumRegionSize: CGFloat = 6
+
     private init() {
     }
 
@@ -184,6 +194,14 @@ public final class RegionSelectionCoordinator {
         liveColorSample = nil
         sessionPrimaryHeight = screens.first?.frame.height ?? 0
 
+        fullDisplayModifier = AppSettings.shared.fullDisplayClickModifier.cgFlag
+        isFullDisplayModifierHeld = CGEventSource.flagsState(.combinedSessionState).contains(fullDisplayModifier)
+        sessionWindows = []
+        sessionWindowsFetchedAt = 0
+        if supportsWindowClick {
+            refreshSessionWindowsIfStale()
+        }
+
         panelPoolPurge?.cancel()
         panelPoolPurge = nil
 
@@ -280,6 +298,8 @@ public final class RegionSelectionCoordinator {
         liveStartPoint = nil
         liveCurrentPoint = nil
         liveIsDragging = false
+        sessionWindows = []
+        isFullDisplayModifierHeld = false
 
         if let monitor = localKeyDownMonitor {
             NSEvent.removeMonitor(monitor)
@@ -398,7 +418,8 @@ public final class RegionSelectionCoordinator {
             eventMask(for: .rightMouseUp) |
             eventMask(for: .otherMouseDown) |
             eventMask(for: .scrollWheel) |
-            eventMask(for: .keyDown)
+            eventMask(for: .keyDown) |
+            eventMask(for: .flagsChanged)
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
 
@@ -513,6 +534,7 @@ public final class RegionSelectionCoordinator {
             liveStartPoint = cgPoint
             liveCurrentPoint = cgPoint
             liveIsDragging = true
+            isFullDisplayModifierHeld = event.flags.contains(fullDisplayModifier)
             updateOverlays(globalCGPoint: cgPoint)
             return true // consume
 
@@ -538,8 +560,23 @@ public final class RegionSelectionCoordinator {
                 return true
             }
 
-            performLiveCapture(startCG: start, endCG: end)
+            // A click (no real drag) captures the window under the cursor unless the full-display modifier is held
+            var clickedWindow: CaptureService.WindowInfo?
+            if supportsWindowClick && !Self.isRegionSelection(start, end) && !event.flags.contains(fullDisplayModifier) {
+                clickedWindow = CaptureService.window(at: start, in: CaptureService.shared.onScreenWindows())
+            }
+            performLiveCapture(startCG: start, endCG: end, clickedWindow: clickedWindow)
             return true // consume
+
+        case .flagsChanged:
+            let held = event.flags.contains(fullDisplayModifier)
+            if held != isFullDisplayModifierHeld {
+                isFullDisplayModifierHeld = held
+                if let point = liveCurrentPoint {
+                    updateOverlays(globalCGPoint: point)
+                }
+            }
+            return false // never swallow modifier changes
 
         case .rightMouseDown:
             finish(with: nil)
@@ -563,6 +600,40 @@ public final class RegionSelectionCoordinator {
         default:
             return false
         }
+    }
+
+    // MARK: - Window Click Helpers
+
+    /// Area and OCR selections capture the clicked window; ruler and color picker do not
+    private var supportsWindowClick: Bool {
+        activeMode == .area || activeMode == .ocr
+    }
+
+    /// Whether two CG points span a region selection rather than a click
+    static func isRegionSelection(_ a: CGPoint, _ b: CGPoint) -> Bool {
+        abs(a.x - b.x) >= minimumRegionSize && abs(a.y - b.y) >= minimumRegionSize
+    }
+
+    /// Re-reads the on-screen window list at most every `windowListRefreshInterval` while hovering
+    private func refreshSessionWindowsIfStale() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - sessionWindowsFetchedAt >= Self.windowListRefreshInterval else { return }
+        sessionWindowsFetchedAt = now
+        sessionWindows = CaptureService.shared.onScreenWindows()
+    }
+
+    /// The window a click at the current state would capture, in CG global space, or nil
+    private func highlightedWindowBounds(at globalCGPoint: CGPoint) -> CGRect? {
+        guard supportsWindowClick, !isFullDisplayModifierHeld else { return nil }
+        let anchor: CGPoint
+        if liveIsDragging, let start = liveStartPoint {
+            guard !Self.isRegionSelection(start, globalCGPoint) else { return nil }
+            anchor = start
+        } else {
+            refreshSessionWindowsIfStale()
+            anchor = globalCGPoint
+        }
+        return CaptureService.window(at: anchor, in: sessionWindows)?.bounds
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -879,6 +950,8 @@ public final class RegionSelectionCoordinator {
             }
         }
 
+        let windowCGBounds = highlightedWindowBounds(at: globalCGPoint)
+
         for panel in overlayPanels {
             guard let view = panel.contentView as? RegionSelectionView else { continue }
             let screenFrame = view.targetScreen.frame
@@ -906,17 +979,27 @@ public final class RegionSelectionCoordinator {
                 )
             }
 
+            let localWindowRect = windowCGBounds.map {
+                NSRect(
+                    x: $0.minX - screenFrame.origin.x,
+                    y: (screenHeight - $0.maxY) - screenFrame.origin.y,
+                    width: $0.width,
+                    height: $0.height
+                )
+            }
+
             view.externalUpdate(
                 mousePoint: localPt,
                 isDragging: liveIsDragging,
                 selectionStart: localStart,
-                selectionCurrent: localCurrent
+                selectionCurrent: localCurrent,
+                windowHighlight: localWindowRect
             )
         }
     }
 
     /// On mouse release: hide overlays, take a clean screenshot of the display, and crop to selection.
-    private func performLiveCapture(startCG: NSPoint, endCG: NSPoint) {
+    private func performLiveCapture(startCG: NSPoint, endCG: NSPoint, clickedWindow: CaptureService.WindowInfo? = nil) {
         let midX = (startCG.x + endCG.x) / 2.0
         let midY = (startCG.y + endCG.y) / 2.0
 
@@ -952,7 +1035,20 @@ public final class RegionSelectionCoordinator {
         if let regHandler = regionCompletionHandler {
             regionCompletionHandler = nil
             finish(with: nil)
-            let chosenRect = (selRect.width >= 6 && selRect.height >= 6) ? selRect : NSRect(origin: .zero, size: screenFrame.size)
+            let fullRect = NSRect(origin: .zero, size: screenFrame.size)
+            var chosenRect = (selRect.width >= 6 && selRect.height >= 6) ? selRect : fullRect
+            if let window = clickedWindow {
+                // A clicked window selects its bounds, clipped to the display the click landed on
+                let windowRect = NSRect(
+                    x: window.bounds.minX - screenFrame.origin.x,
+                    y: (primaryHeight - window.bounds.maxY) - screenFrame.origin.y,
+                    width: window.bounds.width,
+                    height: window.bounds.height
+                ).intersection(fullRect)
+                if windowRect.width >= 6 && windowRect.height >= 6 {
+                    chosenRect = windowRect
+                }
+            }
             regHandler(SelectedRegionInfo(rect: chosenRect, screen: targetScreen, displayID: displayID))
             return
         }
@@ -962,7 +1058,21 @@ public final class RegionSelectionCoordinator {
 
         let captureAction = { [weak self] in
             guard let self = self else { return }
-            if isRegion {
+            if !isRegion, let window = clickedWindow {
+                let isOCR = self.activeMode == .ocr
+                CaptureManager.shared.lastCapture = LastCaptureRecord(
+                    mode: .window(windowID: window.id, screenFrame: screenFrame, isOCR: isOCR)
+                )
+                // The cursor is never composited into OCR input
+                let image = isOCR
+                    ? CaptureService.shared.captureWindow(window.id)
+                    : CaptureService.shared.captureWindowWithCursor(window.id, includeCursor: AppSettings.shared.includeCursor)
+                if image == nil {
+                    NSLog("Window capture failed for window %u", window.id)
+                }
+                // Never substitute a full-display image for a failed window capture
+                self.finish(with: image)
+            } else if isRegion {
                 let mode: LastCaptureRecord.Mode = (self.activeMode == .ocr)
                     ? .ocr(rect: selRect, screenFrame: screenFrame, displayID: displayID)
                     : .region(rect: selRect, screenFrame: screenFrame, displayID: displayID)
@@ -1139,6 +1249,8 @@ final class RegionSelectionView: NSView {
     private var currentPoint: NSPoint?
     private var currentMousePoint: NSPoint?
     private var isDragging = false
+    /// Bounds of the window a click would capture, in view coordinates (may extend past this screen)
+    private var windowHighlight: NSRect?
 
     init(
         frame frameRect: NSRect,
@@ -1179,6 +1291,7 @@ final class RegionSelectionView: NSView {
         currentPoint = nil
         currentMousePoint = nil
         isDragging = false
+        windowHighlight = nil
         screenImage = nil
         needsDisplay = true
     }
@@ -1208,12 +1321,14 @@ final class RegionSelectionView: NSView {
         mousePoint: NSPoint?,
         isDragging dragging: Bool,
         selectionStart: NSPoint?,
-        selectionCurrent: NSPoint?
+        selectionCurrent: NSPoint?,
+        windowHighlight highlight: NSRect? = nil
     ) {
         let changed = (currentMousePoint != mousePoint) ||
                       (isDragging != dragging) ||
                       (startPoint != selectionStart) ||
-                      (currentPoint != selectionCurrent)
+                      (currentPoint != selectionCurrent) ||
+                      (windowHighlight != highlight)
         guard changed else { return }
 
         // Repaint only what changed: the previous and the new crosshair/badge/marquee areas
@@ -1222,6 +1337,7 @@ final class RegionSelectionView: NSView {
         isDragging = dragging
         startPoint = selectionStart
         currentPoint = selectionCurrent
+        windowHighlight = highlight
         for rect in oldDirty + dirtyRects() {
             setNeedsDisplay(rect)
         }
@@ -1242,6 +1358,12 @@ final class RegionSelectionView: NSView {
         }
         if isDragging, let start = startPoint, let current = currentPoint {
             rects.append(normalizedRect(from: start, to: current).insetBy(dx: -6, dy: -6))
+        }
+        if let highlight = windowHighlight {
+            let visible = highlight.insetBy(dx: -4, dy: -4).intersection(bounds)
+            if !visible.isNull && !visible.isEmpty {
+                rects.append(visible)
+            }
         }
         return rects
     }
@@ -1301,6 +1423,24 @@ final class RegionSelectionView: NSView {
     // MARK: - Area & OCR Modes
 
     private func drawAreaAndOCR(in context: CGContext, isOCR: Bool) {
+        // 0. Window a click would capture
+        if let highlight = windowHighlight, highlight.intersects(bounds) {
+            context.saveGState()
+            let path = CGPath(roundedRect: highlight.insetBy(dx: 1, dy: 1), cornerWidth: 10, cornerHeight: 10, transform: nil)
+            context.addPath(path)
+            context.setFillColor(isOCR
+                ? CGColor(red: 0.66, green: 0.33, blue: 0.97, alpha: 0.16)
+                : CGColor(red: 0.12, green: 0.58, blue: 1.0, alpha: 0.16))
+            context.fillPath()
+            context.addPath(path)
+            context.setStrokeColor(isOCR
+                ? CGColor(red: 0.58, green: 0.20, blue: 0.92, alpha: 0.90)
+                : CGColor(red: 0.12, green: 0.58, blue: 1.0, alpha: 0.90))
+            context.setLineWidth(2)
+            context.strokePath()
+            context.restoreGState()
+        }
+
         // 1. Selection Marquee
         if isDragging, let start = startPoint, let current = currentPoint {
             let selRect = normalizedRect(from: start, to: current)

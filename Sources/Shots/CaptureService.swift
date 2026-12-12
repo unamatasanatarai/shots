@@ -116,6 +116,73 @@ public final class CaptureService {
         return CGDisplayCreateImage(displayID).flatMap { cropImage($0, to: selRect, in: viewSize) }
     }
 
+    // MARK: - Window Capture
+
+    /// An on-screen window, with bounds in CoreGraphics global space (origin top-left of the primary display).
+    public struct WindowInfo: Equatable {
+        public let id: CGWindowID
+        public let bounds: CGRect
+    }
+
+    /// Normal (layer 0) on-screen windows of other apps, front to back. Menu bar, Dock, desktop
+    /// and Shots' own overlay panels are excluded.
+    public func onScreenWindows() -> [WindowInfo] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [] }
+        return Self.windows(fromWindowList: list, excludingPID: ProcessInfo.processInfo.processIdentifier)
+    }
+
+    /// Parses CGWindowListCopyWindowInfo output (kept separate so it can be tested with synthetic lists).
+    static func windows(fromWindowList list: [[String: Any]], excludingPID ownPID: pid_t) -> [WindowInfo] {
+        list.compactMap { info in
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != ownPID,
+                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
+                  let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict),
+                  bounds.width >= 1, bounds.height >= 1 else { return nil }
+            return WindowInfo(id: id, bounds: bounds)
+        }
+    }
+
+    /// Frontmost window containing a CG point in a front-to-back list.
+    public static func window(at cgPoint: CGPoint, in windows: [WindowInfo]) -> WindowInfo? {
+        windows.first { $0.bounds.contains(cgPoint) }
+    }
+
+    /// Captures a single window (even where other windows overlap it), without its shadow.
+    /// Returns nil when the window no longer exists.
+    public func captureWindow(_ windowID: CGWindowID) -> CGImage? {
+        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution]),
+              image.width > 1, image.height > 1 else { return nil }
+        return image
+    }
+
+    /// Current bounds of a window in CG global space, or nil when it is gone.
+    public func bounds(ofWindow windowID: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
+              let dict = list.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: dict)
+    }
+
+    /// Captures a window and, if enabled, composites the cursor where it overlaps the window.
+    public func captureWindowWithCursor(_ windowID: CGWindowID, includeCursor: Bool) -> CGImage? {
+        guard var image = captureWindow(windowID) else { return nil }
+        if includeCursor, let cgBounds = bounds(ofWindow: windowID) {
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+            // compositeCursor takes a screen plus a crop rect local to it (AppKit, origin bottom-left)
+            let center = CGPoint(x: cgBounds.midX, y: cgBounds.midY)
+            if let screen = screen(containingCGPoint: center) ?? NSScreen.main {
+                let appKitRect = NSRect(x: cgBounds.minX, y: primaryHeight - cgBounds.maxY,
+                                        width: cgBounds.width, height: cgBounds.height)
+                let local = appKitRect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+                image = compositeCursor(on: image, screen: screen, cropRect: local) ?? image
+            }
+        }
+        return image
+    }
+
     // MARK: - Area & Region Cropping
 
     /// Normalizes two arbitrary points into a positive width/height NSRect.

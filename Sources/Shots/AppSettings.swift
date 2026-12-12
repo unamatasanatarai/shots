@@ -67,6 +67,35 @@ public enum ScrollingCaptureSpeed: String, CaseIterable, Identifiable {
     }
 }
 
+/// Modifier that, held while clicking during an area or OCR selection, captures the whole display
+/// instead of the window under the cursor.
+public enum FullDisplayClickModifier: String, CaseIterable, Identifiable {
+    case option = "option"
+    case command = "command"
+    case control = "control"
+    case shift = "shift"
+
+    public var id: String { rawValue }
+
+    public var symbol: String {
+        switch self {
+        case .option: return "⌥"
+        case .command: return "⌘"
+        case .control: return "⌃"
+        case .shift: return "⇧"
+        }
+    }
+
+    public var cgFlag: CGEventFlags {
+        switch self {
+        case .option: return .maskAlternate
+        case .command: return .maskCommand
+        case .control: return .maskControl
+        case .shift: return .maskShift
+        }
+    }
+}
+
 /// Immutable copy of the settings the capture pipeline reads off the main thread.
 public struct CaptureSettingsSnapshot: Equatable {
     public var saveDirectoryPath: String
@@ -112,6 +141,7 @@ public final class AppSettings: ObservableObject {
         public static let jpgQuality = "jpgQuality"
         public static let launchAtLogin = "launchAtLogin"
         public static let scrollingCaptureSpeed = "scrollingCaptureSpeed"
+        public static let fullDisplayClickModifier = "fullDisplayClickModifier"
     }
 
     private let defaults: UserDefaults
@@ -412,6 +442,13 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    /// Held while clicking in area/OCR selection to capture the whole display instead of the window under the cursor
+    @Published public var fullDisplayClickModifier: FullDisplayClickModifier {
+        didSet {
+            defaults.set(fullDisplayClickModifier.rawValue, forKey: Keys.fullDisplayClickModifier)
+        }
+    }
+
     /// Thread-safe (reads the locked mirror).
     public var jpgCompressionFactor: Double {
         captureSnapshot.jpgCompressionFactor
@@ -557,6 +594,9 @@ public final class AppSettings: ObservableObject {
         } else {
             self.scrollingCaptureSpeed = .normal
         }
+
+        self.fullDisplayClickModifier = defaults.string(forKey: Keys.fullDisplayClickModifier)
+            .flatMap(FullDisplayClickModifier.init(rawValue:)) ?? .option
 
         // didSet does not run during init: seed the thread-safe mirror explicitly
         _snapshot = CaptureSettingsSnapshot(
