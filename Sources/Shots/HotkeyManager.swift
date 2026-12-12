@@ -4,16 +4,18 @@ import Cocoa
 public final class HotKeyManager {
     public static let shared = HotKeyManager()
 
+    /// Registers one hotkey with the system (RegisterEventHotKey in production; replaced in tests)
+    typealias Registrar = (_ keyCode: UInt32, _ modifiers: UInt32, _ id: EventHotKeyID, _ ref: inout EventHotKeyRef?) -> OSStatus
+
     private var eventHandlerRef: EventHandlerRef?
-    private var hotKeyRefArea: EventHotKeyRef?
-    private var hotKeyRefFullscreen: EventHotKeyRef?
-    private var hotKeyRefRepeat: EventHotKeyRef?
-    private var hotKeyRefOCR: EventHotKeyRef?
-    private var hotKeyRefScrolling: EventHotKeyRef?
-    private var hotKeyRefRuler: EventHotKeyRef?
-    private var hotKeyRefColorPicker: EventHotKeyRef?
+    /// Registered hotkeys by Carbon hotkey ID (see AppSettings.hotkeySlots)
+    private var registeredHotKeys: [UInt32: EventHotKeyRef] = [:]
 
     private let signature: OSType = 0x5343524E /* 'SCRN' */
+
+    private let settings: AppSettings
+    private let registrar: Registrar
+    private let unregistrar: (EventHotKeyRef) -> Void
 
     public var onTrigger: (() -> Void)?
     public var onAreaCaptureTrigger: (() -> Void)?
@@ -24,16 +26,31 @@ public final class HotKeyManager {
     public var onRulerTrigger: (() -> Void)?
     public var onColorPickerTrigger: (() -> Void)?
 
-    public init() {
-        installCarbonEventHandler()
-        registerCurrentHotkey()
+    public convenience init() {
+        self.init(settings: AppSettings.shared)
+    }
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleHotkeyChanged),
-            name: AppSettings.hotkeyDidChangeNotification,
-            object: nil
-        )
+    /// `attachToSystem: false` skips the Carbon event handler and the settings-change observer, so a
+    /// manager with a stub registrar never touches system-wide hotkey state.
+    init(
+        settings: AppSettings,
+        registrar: @escaping Registrar = HotKeyManager.systemRegister,
+        unregistrar: @escaping (EventHotKeyRef) -> Void = { UnregisterEventHotKey($0) },
+        attachToSystem: Bool = true
+    ) {
+        self.settings = settings
+        self.registrar = registrar
+        self.unregistrar = unregistrar
+        if attachToSystem {
+            installCarbonEventHandler()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleHotkeyChanged),
+                name: AppSettings.hotkeyDidChangeNotification,
+                object: nil
+            )
+        }
+        registerCurrentHotkey()
     }
 
     deinit {
@@ -41,6 +58,10 @@ public final class HotKeyManager {
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
         }
+    }
+
+    static func systemRegister(_ keyCode: UInt32, _ modifiers: UInt32, _ id: EventHotKeyID, _ ref: inout EventHotKeyRef?) -> OSStatus {
+        RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &ref)
     }
 
     private func installCarbonEventHandler() {
@@ -53,23 +74,7 @@ public final class HotKeyManager {
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { (_, theEvent, userData) -> OSStatus in
-                guard let userData = userData, let event = theEvent else { return noErr }
-                let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-
-                var hotKeyID = EventHotKeyID()
-                let paramStatus = GetEventParameter(
-                    event,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
-                )
-                // An unreadable event must not default to a hotkey ID (that started an area capture)
-                guard paramStatus == noErr else { return paramStatus }
-                manager.handleHotkeyEvent(id: hotKeyID.id)
-                return noErr
+                HotKeyManager.handleCarbonEvent(theEvent, userData: userData)
             },
             1,
             &eventType,
@@ -82,14 +87,33 @@ public final class HotKeyManager {
         }
     }
 
+    /// Carbon hotkey-pressed handler: `userData` is the unretained HotKeyManager
+    static func handleCarbonEvent(_ theEvent: EventRef?, userData: UnsafeMutableRawPointer?) -> OSStatus {
+        guard let userData = userData, let event = theEvent else { return noErr }
+        let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+
+        var hotKeyID = EventHotKeyID()
+        let paramStatus = GetEventParameter(
+            event,
+            EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID),
+            nil,
+            MemoryLayout<EventHotKeyID>.size,
+            nil,
+            &hotKeyID
+        )
+        // An unreadable event must not default to a hotkey ID (that started an area capture)
+        guard paramStatus == noErr else { return paramStatus }
+        manager.handleHotkeyEvent(id: hotKeyID.id)
+        return noErr
+    }
+
     @discardableResult
     public func registerCurrentHotkey() -> Bool {
         unregisterHotkey()
 
-        let settings = AppSettings.shared
         guard settings.globalHotkeysEnabled else {
-            settings.isHotkeyConflict = false
-            settings.hotkeyErrorMessage = nil
+            settings.recordHotkeyRegistration(succeeded: true)
             return true
         }
 
@@ -98,188 +122,60 @@ public final class HotKeyManager {
             return false
         }
 
-        var allSucceeded = true
+        // Every assigned shortcut is attempted, even after one fails
+        let failed = AppSettings.hotkeySlots.filter { settings.isShortcutAssigned($0) && !register($0) }
+        settings.recordHotkeyRegistration(succeeded: failed.isEmpty)
+        return failed.isEmpty
+    }
 
-        // 1. Area Screenshot (id: 1)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.hotkeyKeyCode, carbonMods: settings.hotkeyModifiers) {
-            let areaStatus = RegisterEventHotKey(
-                UInt32(settings.hotkeyKeyCode),
-                settings.hotkeyModifiers,
-                EventHotKeyID(signature: signature, id: 1),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefArea
-            )
-            if areaStatus != noErr {
-                NSLog("Failed to register Area shortcut (%@): %d", settings.areaShortcutDisplayString, areaStatus)
-                allSucceeded = false
-            }
+    private func register(_ slot: HotkeySlot) -> Bool {
+        var ref: EventHotKeyRef?
+        let status = registrar(
+            UInt32(settings[keyPath: slot.keyCode]),
+            settings[keyPath: slot.modifiers],
+            EventHotKeyID(signature: signature, id: slot.id),
+            &ref
+        )
+        if let ref = ref {
+            registeredHotKeys[slot.id] = ref
         }
-
-        // 2. Fullscreen Screenshot (id: 2)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.fullscreenShortcutKeyCode, carbonMods: settings.fullscreenShortcutModifiers) {
-            let fsStatus = RegisterEventHotKey(
-                UInt32(settings.fullscreenShortcutKeyCode),
-                settings.fullscreenShortcutModifiers,
-                EventHotKeyID(signature: signature, id: 2),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefFullscreen
-            )
-            if fsStatus != noErr {
-                NSLog("Failed to register Fullscreen shortcut (%@): %d", settings.fullscreenShortcutDisplayString, fsStatus)
-                allSucceeded = false
-            }
-        }
-
-        // 3. Repeat Previous Screenshot (id: 3)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.repeatShortcutKeyCode, carbonMods: settings.repeatShortcutModifiers) {
-            let repStatus = RegisterEventHotKey(
-                UInt32(settings.repeatShortcutKeyCode),
-                settings.repeatShortcutModifiers,
-                EventHotKeyID(signature: signature, id: 3),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefRepeat
-            )
-            if repStatus != noErr {
-                NSLog("Failed to register Repeat shortcut (%@): %d", settings.repeatShortcutDisplayString, repStatus)
-                allSucceeded = false
-            }
-        }
-
-        // 4. OCR Recognition (id: 4)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.ocrShortcutKeyCode, carbonMods: settings.ocrShortcutModifiers) {
-            let ocrStatus = RegisterEventHotKey(
-                UInt32(settings.ocrShortcutKeyCode),
-                settings.ocrShortcutModifiers,
-                EventHotKeyID(signature: signature, id: 4),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefOCR
-            )
-            if ocrStatus != noErr {
-                NSLog("Failed to register OCR shortcut (%@): %d", settings.ocrShortcutDisplayString, ocrStatus)
-                allSucceeded = false
-            }
-        }
-
-        // 5. Scrolling Capture (id: 5)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.scrollingShortcutKeyCode, carbonMods: settings.scrollingShortcutModifiers) {
-            let scrollStatus = RegisterEventHotKey(
-                UInt32(settings.scrollingShortcutKeyCode),
-                settings.scrollingShortcutModifiers,
-                EventHotKeyID(signature: signature, id: 5),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefScrolling
-            )
-            if scrollStatus != noErr {
-                NSLog("Failed to register Scrolling shortcut (%@): %d", settings.scrollingShortcutDisplayString, scrollStatus)
-                allSucceeded = false
-            }
-        }
-
-        // 6. Screen Ruler (id: 6)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.rulerShortcutKeyCode, carbonMods: settings.rulerShortcutModifiers) {
-            let rulerStatus = RegisterEventHotKey(
-                UInt32(settings.rulerShortcutKeyCode),
-                settings.rulerShortcutModifiers,
-                EventHotKeyID(signature: signature, id: 6),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefRuler
-            )
-            if rulerStatus != noErr {
-                NSLog("Failed to register Ruler shortcut (%@): %d", settings.rulerShortcutDisplayString, rulerStatus)
-                allSucceeded = false
-            }
-        }
-
-        // 7. Color Picker (id: 7)
-        if KeyCodes.isShortcutAssigned(keyCode: settings.colorPickerShortcutKeyCode, carbonMods: settings.colorPickerShortcutModifiers) {
-            let pickerStatus = RegisterEventHotKey(
-                UInt32(settings.colorPickerShortcutKeyCode),
-                settings.colorPickerShortcutModifiers,
-                EventHotKeyID(signature: signature, id: 7),
-                GetApplicationEventTarget(),
-                0,
-                &hotKeyRefColorPicker
-            )
-            if pickerStatus != noErr {
-                NSLog("Failed to register Color Picker shortcut (%@): %d", settings.colorPickerShortcutDisplayString, pickerStatus)
-                allSucceeded = false
-            }
-        }
-
-        if !allSucceeded {
-            settings.isHotkeyConflict = true
-            settings.hotkeyErrorMessage = "One or more shortcuts are unavailable (used by macOS or another app)."
+        guard status == noErr else {
+            NSLog("Failed to register %@ shortcut (%@): %d", slot.name, settings.shortcutDisplayString(slot), status)
             return false
-        } else {
-            settings.isHotkeyConflict = false
-            settings.hotkeyErrorMessage = nil
-            return true
         }
+        return true
+    }
+
+    /// Carbon hotkey IDs currently registered with the system
+    var registeredHotKeyIDs: Set<UInt32> {
+        Set(registeredHotKeys.keys)
     }
 
     public func unregisterHotkey() {
-        if let ref = hotKeyRefArea {
-            UnregisterEventHotKey(ref)
-            hotKeyRefArea = nil
+        for ref in registeredHotKeys.values {
+            unregistrar(ref)
         }
-        if let ref = hotKeyRefFullscreen {
-            UnregisterEventHotKey(ref)
-            hotKeyRefFullscreen = nil
-        }
-        if let ref = hotKeyRefRepeat {
-            UnregisterEventHotKey(ref)
-            hotKeyRefRepeat = nil
-        }
-        if let ref = hotKeyRefOCR {
-            UnregisterEventHotKey(ref)
-            hotKeyRefOCR = nil
-        }
-        if let ref = hotKeyRefScrolling {
-            UnregisterEventHotKey(ref)
-            hotKeyRefScrolling = nil
-        }
-        if let ref = hotKeyRefRuler {
-            UnregisterEventHotKey(ref)
-            hotKeyRefRuler = nil
-        }
-        if let ref = hotKeyRefColorPicker {
-            UnregisterEventHotKey(ref)
-            hotKeyRefColorPicker = nil
+        registeredHotKeys.removeAll()
+    }
+
+    func handleHotkeyEvent(id: UInt32) {
+        DispatchQueue.main.async { [weak self] in
+            self?.trigger(for: id)?()
         }
     }
 
-    private func handleHotkeyEvent(id: UInt32) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            switch id {
-            case 1:
-                if let onArea = self.onAreaCaptureTrigger {
-                    onArea()
-                } else {
-                    self.onTrigger?()
-                }
-            case 2:
-                self.onFullscreenCaptureTrigger?()
-            case 3:
-                self.onRepeatCaptureTrigger?()
-            case 4:
-                self.onOCRCaptureTrigger?()
-            case 5:
-                self.onScrollingCaptureTrigger?()
-            case 6:
-                self.onRulerTrigger?()
-            case 7:
-                self.onColorPickerTrigger?()
-            default:
-                self.onTrigger?()
-            }
-        }
+    /// The callback for a Carbon hotkey ID; Area falls back to `onTrigger`, as do unknown IDs
+    func trigger(for id: UInt32) -> (() -> Void)? {
+        let triggers: [UInt32: (() -> Void)?] = [
+            1: onAreaCaptureTrigger ?? onTrigger,
+            2: onFullscreenCaptureTrigger,
+            3: onRepeatCaptureTrigger,
+            4: onOCRCaptureTrigger,
+            5: onScrollingCaptureTrigger,
+            6: onRulerTrigger,
+            7: onColorPickerTrigger
+        ]
+        return triggers[id] ?? onTrigger
     }
 
     @objc private func handleHotkeyChanged() {

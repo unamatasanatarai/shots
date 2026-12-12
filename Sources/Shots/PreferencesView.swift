@@ -30,29 +30,41 @@ public struct PreferencesView: View {
 
         var id: String { rawValue }
 
+        private static let icons: [ShortcutTarget: String] = [
+            .area: "viewfinder",
+            .fullscreen: "display",
+            .repeatCapture: "arrow.counterclockwise",
+            .ocr: "text.viewfinder",
+            .scrolling: "arrow.up.and.down.circle",
+            .ruler: "ruler",
+            .colorPicker: "eyedropper"
+        ]
+
         var icon: String {
-            switch self {
-            case .area: return "viewfinder"
-            case .fullscreen: return "display"
-            case .repeatCapture: return "arrow.counterclockwise"
-            case .ocr: return "text.viewfinder"
-            case .scrolling: return "arrow.up.and.down.circle"
-            case .ruler: return "ruler"
-            case .colorPicker: return "eyedropper"
-            }
+            Self.icons[self] ?? "keyboard"
+        }
+
+        /// The settings slot behind this row (cases are declared in AppSettings.hotkeySlots order)
+        var slot: HotkeySlot {
+            AppSettings.hotkeySlots[Self.allCases.firstIndex(of: self) ?? 0]
         }
     }
 
-    @ObservedObject public var settings = AppSettings.shared
+    @ObservedObject public var settings: AppSettings
     @State private var selectedTab: Tab = .capture
-    @State private var recordingTarget: ShortcutTarget? = nil
-    @State private var eventMonitor: Any?
-    @State private var screenCaptureGranted: Bool = PermissionsManager.shared.isScreenRecordingGranted
-    @State private var accessibilityGranted: Bool = PermissionsManager.shared.isAccessibilityGranted
+    @StateObject private var recorder: ShortcutRecorder
+    @StateObject private var permissions = PermissionsState()
 
-    public var isRecordingHotkey: Bool { recordingTarget != nil }
+    public var isRecordingHotkey: Bool { recorder.isRecording }
 
-    public init() {}
+    public init() {
+        self.init(settings: AppSettings.shared)
+    }
+
+    init(settings: AppSettings) {
+        _settings = ObservedObject(wrappedValue: settings)
+        _recorder = StateObject(wrappedValue: ShortcutRecorder(settings: settings))
+    }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -80,7 +92,7 @@ public struct PreferencesView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 220)
                 .onChange(of: selectedTab) { _ in
-                    stopRecording()
+                    recorder.stop()
                 }
             }
             .padding(.horizontal, 18)
@@ -92,33 +104,7 @@ public struct PreferencesView: View {
             // Active Tab Content
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 12) {
-                    switch selectedTab {
-                    case .general:
-                        GeneralTab(
-                            settings: settings,
-                            screenCaptureGranted: screenCaptureGranted,
-                            accessibilityGranted: accessibilityGranted,
-                            onChooseFolder: chooseFolder
-                        )
-                    case .capture:
-                        CaptureTab(settings: settings)
-                    case .shortcuts:
-                        ShortcutsTab(
-                            settings: settings,
-                            recordingTarget: recordingTarget,
-                            onToggleRecording: toggleRecording,
-                            onClearShortcut: clearShortcut,
-                            onResetShortcut: resetShortcut,
-                            onClearAll: {
-                                stopRecording()
-                                settings.clearAllHotkeys()
-                            },
-                            onResetAll: {
-                                stopRecording()
-                                settings.resetHotkeysToDefault()
-                            }
-                        )
-                    }
+                    tabContent.view(for: selectedTab)
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
@@ -136,195 +122,58 @@ public struct PreferencesView: View {
         }
         .frame(width: 480, height: 435)
         .onAppear {
-            updatePermissions()
+            permissions.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            updatePermissions()
+            permissions.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            updatePermissions()
+            permissions.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("PreferencesViewRefreshPermissions"))) { _ in
-            updatePermissions()
+            permissions.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("PreferencesWindowDidResignKey"))) { _ in
-            stopRecording()
+            recorder.stop()
         }
         .onDisappear {
-            stopRecording()
+            recorder.stop()
         }
     }
 
-    private func updatePermissions() {
-        let newScreen = PermissionsManager.shared.isScreenRecordingGranted
-        let newAX = PermissionsManager.shared.isAccessibilityGranted
-        if screenCaptureGranted != newScreen {
-            screenCaptureGranted = newScreen
-        }
-        if accessibilityGranted != newAX {
-            accessibilityGranted = newAX
-        }
-    }
-
-    // MARK: - Hotkey Recorder Handlers
-
-    private func toggleRecording(for target: ShortcutTarget) {
-        if recordingTarget == target {
-            stopRecording()
-        } else {
-            startRecording(for: target)
-        }
-    }
-
-    private func startRecording(for target: ShortcutTarget) {
-        stopRecording()
-        recordingTarget = target
-        // Registered global hotkeys are consumed before this app-local monitor sees them: pressing an
-        // in-use combo would fire that action instead of being recorded (or flagged as a conflict)
-        HotKeyManager.shared.unregisterHotkey()
-
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown]) { event in
-            if event.type == .leftMouseDown || event.type == .rightMouseDown {
-                self.stopRecording()
-                return event
-            }
-
-            if event.type == .keyDown {
-                // Escape cancels
-                if event.keyCode == 53 {
-                    self.stopRecording()
-                    return nil
-                }
-
-                // Delete or Forward Delete removes/clears the shortcut
-                if event.keyCode == 51 || event.keyCode == 117 {
-                    self.clearShortcut(for: target)
-                    self.stopRecording()
-                    return nil
-                }
-
-                let carbonMods = KeyCodes.carbonModifiers(from: event.modifierFlags)
-                // Require at least one modifier key or a true F-key (F1–F20); arrows, Home/End,
-                // Page Up/Down and Help need a modifier, matching what HotkeyManager registers
-                if KeyCodes.isRecordableShortcut(keyCode: event.keyCode, carbonMods: carbonMods) {
-                    // Key and modifiers as one change: one re-registration, never a half-updated combo
-                    self.settings.performHotkeyBatchUpdate {
-                        switch target {
-                        case .area:
-                            self.settings.hotkeyKeyCode = event.keyCode
-                            self.settings.hotkeyModifiers = carbonMods
-                        case .fullscreen:
-                            self.settings.fullscreenShortcutKeyCode = event.keyCode
-                            self.settings.fullscreenShortcutModifiers = carbonMods
-                        case .repeatCapture:
-                            self.settings.repeatShortcutKeyCode = event.keyCode
-                            self.settings.repeatShortcutModifiers = carbonMods
-                        case .ocr:
-                            self.settings.ocrShortcutKeyCode = event.keyCode
-                            self.settings.ocrShortcutModifiers = carbonMods
-                        case .scrolling:
-                            self.settings.scrollingShortcutKeyCode = event.keyCode
-                            self.settings.scrollingShortcutModifiers = carbonMods
-                        case .ruler:
-                            self.settings.rulerShortcutKeyCode = event.keyCode
-                            self.settings.rulerShortcutModifiers = carbonMods
-                        case .colorPicker:
-                            self.settings.colorPickerShortcutKeyCode = event.keyCode
-                            self.settings.colorPickerShortcutModifiers = carbonMods
-                        }
-                    }
-                    self.stopRecording()
-                    return nil
-                }
-            }
-            return nil
-        }
-    }
-
-    private func stopRecording() {
-        let wasRecording = recordingTarget != nil || eventMonitor != nil
-        recordingTarget = nil
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
-        if wasRecording {
-            _ = HotKeyManager.shared.registerCurrentHotkey()
-        }
-    }
-
-    private func clearShortcut(for target: ShortcutTarget) {
-        let noKey = KeyCodes.noKey
-        settings.performHotkeyBatchUpdate {
-            switch target {
-            case .area:
-                settings.hotkeyKeyCode = noKey
-                settings.hotkeyModifiers = 0
-            case .fullscreen:
-                settings.fullscreenShortcutKeyCode = noKey
-                settings.fullscreenShortcutModifiers = 0
-            case .repeatCapture:
-                settings.repeatShortcutKeyCode = noKey
-                settings.repeatShortcutModifiers = 0
-            case .ocr:
-                settings.ocrShortcutKeyCode = noKey
-                settings.ocrShortcutModifiers = 0
-            case .scrolling:
-                settings.scrollingShortcutKeyCode = noKey
-                settings.scrollingShortcutModifiers = 0
-            case .ruler:
-                settings.rulerShortcutKeyCode = noKey
-                settings.rulerShortcutModifiers = 0
-            case .colorPicker:
-                settings.colorPickerShortcutKeyCode = noKey
-                settings.colorPickerShortcutModifiers = 0
-            }
-        }
-    }
-
-    private func resetShortcut(for target: ShortcutTarget) {
-        let defaultMods = UInt32(cmdKey | shiftKey)
-        settings.performHotkeyBatchUpdate {
-            switch target {
-            case .area:
-                settings.hotkeyKeyCode = UInt16(kVK_ANSI_4)
-                settings.hotkeyModifiers = defaultMods
-            case .fullscreen:
-                settings.fullscreenShortcutKeyCode = UInt16(kVK_ANSI_2)
-                settings.fullscreenShortcutModifiers = defaultMods
-            case .repeatCapture:
-                settings.repeatShortcutKeyCode = UInt16(kVK_ANSI_3)
-                settings.repeatShortcutModifiers = defaultMods
-            case .ocr:
-                settings.ocrShortcutKeyCode = UInt16(kVK_ANSI_R)
-                settings.ocrShortcutModifiers = defaultMods
-            case .scrolling:
-                settings.scrollingShortcutKeyCode = UInt16(kVK_ANSI_5)
-                settings.scrollingShortcutModifiers = defaultMods
-            case .ruler:
-                settings.rulerShortcutKeyCode = UInt16(kVK_ANSI_M)
-                settings.rulerShortcutModifiers = defaultMods
-            case .colorPicker:
-                settings.colorPickerShortcutKeyCode = UInt16(kVK_ANSI_C)
-                settings.colorPickerShortcutModifiers = defaultMods
-            }
-        }
+    private var tabContent: PreferencesTabContent {
+        PreferencesTabContent(
+            settings: settings,
+            recorder: recorder,
+            screenCaptureGranted: permissions.screenCaptureGranted,
+            accessibilityGranted: permissions.accessibilityGranted,
+            onChooseFolder: chooseFolder
+        )
     }
 
     private func chooseFolder() {
+        let panel = Self.makeFolderPanel(directoryURL: settings.resolvedSaveDirectoryURL)
+        let response = panel.runModal()
+        Self.applyChosenFolder(response: response, url: panel.url, to: settings)
+        NSCursor.unhide()
+        NSCursor.arrow.set()
+    }
+
+    static func makeFolderPanel(directoryURL: URL) -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         panel.prompt = "Choose"
-        panel.directoryURL = settings.resolvedSaveDirectoryURL
+        panel.directoryURL = directoryURL
+        return panel
+    }
 
-        if panel.runModal() == .OK, let selectedURL = panel.url {
-            settings.saveDirectoryPath = selectedURL.path
-        }
-        NSCursor.unhide()
-        NSCursor.arrow.set()
+    /// Stores the folder picked in the open panel; a cancelled panel changes nothing
+    static func applyChosenFolder(response: NSApplication.ModalResponse, url: URL?, to settings: AppSettings) {
+        guard response == .OK, let selectedURL = url else { return }
+        settings.saveDirectoryPath = selectedURL.path
     }
 
     private static let cachedAppLogo: NSImage? = {
@@ -351,6 +200,281 @@ public struct PreferencesView: View {
     }
 }
 
+// MARK: - Tab Content
+
+/// Builds the view for the selected Preferences tab
+struct PreferencesTabContent {
+    let settings: AppSettings
+    let recorder: ShortcutRecorder
+    let screenCaptureGranted: Bool
+    let accessibilityGranted: Bool
+    let onChooseFolder: () -> Void
+
+    func view(for tab: PreferencesView.Tab) -> AnyView {
+        switch tab {
+        case .general:
+            return AnyView(GeneralTab(
+                settings: settings,
+                screenCaptureGranted: screenCaptureGranted,
+                accessibilityGranted: accessibilityGranted,
+                onChooseFolder: onChooseFolder
+            ))
+        case .capture:
+            return AnyView(CaptureTab(settings: settings))
+        case .shortcuts:
+            return AnyView(ShortcutsTab(settings: settings, recorder: recorder))
+        }
+    }
+}
+
+// MARK: - Permission State
+
+/// Screen Recording / Accessibility grant state shown in the General tab
+final class PermissionsState: ObservableObject {
+    @Published private(set) var screenCaptureGranted: Bool
+    @Published private(set) var accessibilityGranted: Bool
+
+    private let readScreenCapture: () -> Bool
+    private let readAccessibility: () -> Bool
+
+    init(
+        readScreenCapture: @escaping () -> Bool = { PermissionsManager.shared.isScreenRecordingGranted },
+        readAccessibility: @escaping () -> Bool = { PermissionsManager.shared.isAccessibilityGranted }
+    ) {
+        self.readScreenCapture = readScreenCapture
+        self.readAccessibility = readAccessibility
+        self.screenCaptureGranted = readScreenCapture()
+        self.accessibilityGranted = readAccessibility()
+    }
+
+    var allGranted: Bool {
+        screenCaptureGranted && accessibilityGranted
+    }
+
+    /// Re-reads both permissions, publishing only values that changed
+    func refresh() {
+        let newScreen = readScreenCapture()
+        let newAX = readAccessibility()
+        if screenCaptureGranted != newScreen {
+            screenCaptureGranted = newScreen
+        }
+        if accessibilityGranted != newAX {
+            accessibilityGranted = newAX
+        }
+    }
+}
+
+// MARK: - Hotkey Recorder
+
+/// Records a new global shortcut from the next key press while a Shortcuts row is armed
+final class ShortcutRecorder: ObservableObject {
+    typealias Target = PreferencesView.ShortcutTarget
+
+    enum Action: Equatable {
+        /// A click ends recording and is delivered normally
+        case passThrough
+        case cancel
+        case clear
+        case record(keyCode: UInt16, modifiers: UInt32)
+        /// Swallowed without ending recording (modifier changes, keys that need a modifier)
+        case ignore
+    }
+
+    @Published private(set) var target: Target?
+    private var monitor: Any?
+
+    let settings: AppSettings
+    private let suspendHotkeys: () -> Void
+    private let resumeHotkeys: () -> Void
+    private let addMonitor: (@escaping (NSEvent) -> NSEvent?) -> Any?
+    private let removeMonitor: (Any) -> Void
+
+    init(
+        settings: AppSettings,
+        suspendHotkeys: @escaping () -> Void = { HotKeyManager.shared.unregisterHotkey() },
+        resumeHotkeys: @escaping () -> Void = { _ = HotKeyManager.shared.registerCurrentHotkey() },
+        addMonitor: @escaping (@escaping (NSEvent) -> NSEvent?) -> Any? = {
+            NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown], handler: $0)
+        },
+        removeMonitor: @escaping (Any) -> Void = { NSEvent.removeMonitor($0) }
+    ) {
+        self.settings = settings
+        self.suspendHotkeys = suspendHotkeys
+        self.resumeHotkeys = resumeHotkeys
+        self.addMonitor = addMonitor
+        self.removeMonitor = removeMonitor
+    }
+
+    var isRecording: Bool { target != nil }
+
+    func toggle(_ newTarget: Target) {
+        if target == newTarget {
+            stop()
+        } else {
+            start(newTarget)
+        }
+    }
+
+    func start(_ newTarget: Target) {
+        stop()
+        target = newTarget
+        // Registered global hotkeys are consumed before this app-local monitor sees them: pressing an
+        // in-use combo would fire that action instead of being recorded (or flagged as a conflict)
+        suspendHotkeys()
+        monitor = addMonitor { [weak self] event in
+            guard let self = self else { return event }
+            return self.handle(event, for: newTarget)
+        }
+    }
+
+    func stop() {
+        let wasRecording = target != nil || monitor != nil
+        target = nil
+        if let monitor = monitor {
+            removeMonitor(monitor)
+            self.monitor = nil
+        }
+        if wasRecording {
+            resumeHotkeys()
+        }
+    }
+
+    /// Applies one monitored event; returns the event to deliver, or nil to swallow it
+    func handle(_ event: NSEvent, for target: Target) -> NSEvent? {
+        switch Self.action(for: event) {
+        case .passThrough:
+            stop()
+            return event
+        case .cancel:
+            stop()
+            return nil
+        case .clear:
+            clear(target)
+            stop()
+            return nil
+        case let .record(keyCode, modifiers):
+            settings.setShortcut(target.slot, keyCode: keyCode, modifiers: modifiers)
+            stop()
+            return nil
+        case .ignore:
+            return nil
+        }
+    }
+
+    static func action(for event: NSEvent) -> Action {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
+            return .passThrough
+        }
+        guard event.type == .keyDown else { return .ignore }
+        return keyAction(keyCode: event.keyCode, carbonMods: KeyCodes.carbonModifiers(from: event.modifierFlags))
+    }
+
+    static func keyAction(keyCode: UInt16, carbonMods: UInt32) -> Action {
+        // Escape cancels
+        if keyCode == UInt16(kVK_Escape) {
+            return .cancel
+        }
+        // Delete or Forward Delete removes/clears the shortcut
+        if keyCode == UInt16(kVK_Delete) || keyCode == UInt16(kVK_ForwardDelete) {
+            return .clear
+        }
+        // Require at least one modifier key or a true F-key (F1–F20); arrows, Home/End,
+        // Page Up/Down and Help need a modifier, matching what HotkeyManager registers
+        guard KeyCodes.isRecordableShortcut(keyCode: keyCode, carbonMods: carbonMods) else { return .ignore }
+        return .record(keyCode: keyCode, modifiers: carbonMods)
+    }
+
+    func clear(_ target: Target) {
+        settings.clearShortcut(target.slot)
+    }
+
+    func reset(_ target: Target) {
+        settings.resetShortcut(target.slot)
+    }
+
+    func clearAll() {
+        stop()
+        settings.clearAllHotkeys()
+    }
+
+    func resetAll() {
+        stop()
+        settings.resetHotkeysToDefault()
+    }
+}
+
+// MARK: - Styling
+
+/// Colors and weights of a ToggleRow in one state
+struct ToggleRowStyle: Equatable {
+    let iconColor: Color
+    let iconWeight: Font.Weight
+    let titleWeight: Font.Weight
+    let titleColor: Color
+    let badgeText: String
+    let badgeColor: Color
+    let badgeFill: Color
+    let badgeStroke: Color
+
+    static let on = ToggleRowStyle(
+        iconColor: .accentColor,
+        iconWeight: .semibold,
+        titleWeight: .medium,
+        titleColor: .primary,
+        badgeText: "ON",
+        badgeColor: .accentColor,
+        badgeFill: Color.accentColor.opacity(0.14),
+        badgeStroke: Color.accentColor.opacity(0.4)
+    )
+
+    static let off = ToggleRowStyle(
+        iconColor: .secondary.opacity(0.6),
+        iconWeight: .regular,
+        titleWeight: .regular,
+        titleColor: .secondary,
+        badgeText: "OFF",
+        badgeColor: .secondary.opacity(0.6),
+        badgeFill: Color(NSColor.controlColor).opacity(0.6),
+        badgeStroke: Color(NSColor.separatorColor).opacity(0.35)
+    )
+
+    static func forState(isOn: Bool) -> ToggleRowStyle {
+        isOn ? .on : .off
+    }
+
+    static func rowFill(isHovered: Bool) -> Color {
+        isHovered ? Color(NSColor.controlBackgroundColor).opacity(0.5) : Color.clear
+    }
+}
+
+/// Small state-dependent styling decisions of the Preferences cards
+enum PreferencesStyle {
+    static func permissionsBorderColor(granted: Bool) -> Color {
+        granted ? Color(NSColor.separatorColor).opacity(0.4) : Color.orange.opacity(0.5)
+    }
+
+    static func permissionsBorderWidth(granted: Bool) -> CGFloat {
+        granted ? 0.5 : 1.0
+    }
+
+    /// Opacity of a row action button (clear / reset) that is enabled or not
+    static func actionOpacity(enabled: Bool) -> Double {
+        enabled ? 0.75 : 0.15
+    }
+
+    static func shortcutTextColor(_ displayString: String) -> Color {
+        displayString == "None" ? .secondary : .primary
+    }
+
+    static func badgeBackground(isRecording: Bool) -> Color {
+        isRecording ? Color.accentColor.opacity(0.15) : Color(NSColor.controlColor)
+    }
+
+    static func badgeStroke(isRecording: Bool) -> Color {
+        isRecording ? Color.accentColor : Color(NSColor.separatorColor).opacity(0.6)
+    }
+}
+
 // MARK: - Reusable Minimalist Text Toggle Row
 
 private struct ToggleRow: View {
@@ -360,41 +484,42 @@ private struct ToggleRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        Button(action: {
+        let style = ToggleRowStyle.forState(isOn: isOn)
+        return Button(action: {
             isOn.toggle()
         }) {
             HStack(spacing: 11) {
                 Image(systemName: icon)
-                    .foregroundColor(isOn ? .accentColor : .secondary.opacity(0.6))
-                    .font(.system(size: 13, weight: isOn ? .semibold : .regular))
+                    .foregroundColor(style.iconColor)
+                    .font(.system(size: 13, weight: style.iconWeight))
                     .frame(width: 20)
 
                 Text(title)
-                    .font(.system(size: 13, weight: isOn ? .medium : .regular))
-                    .foregroundColor(isOn ? .primary : .secondary)
+                    .font(.system(size: 13, weight: style.titleWeight))
+                    .foregroundColor(style.titleColor)
 
                 Spacer()
 
                 // Pure text toggle badge with dynamic state styling — NO switch/checkbox controls
-                Text(isOn ? "ON" : "OFF")
+                Text(style.badgeText)
                     .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundColor(isOn ? .accentColor : .secondary.opacity(0.6))
+                    .foregroundColor(style.badgeColor)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3.5)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isOn ? Color.accentColor.opacity(0.14) : Color(NSColor.controlColor).opacity(0.6))
+                            .fill(style.badgeFill)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(isOn ? Color.accentColor.opacity(0.4) : Color(NSColor.separatorColor).opacity(0.35), lineWidth: 1)
+                            .stroke(style.badgeStroke, lineWidth: 1)
                     )
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(isHovered ? Color(NSColor.controlBackgroundColor).opacity(0.5) : Color.clear)
+                    .fill(ToggleRowStyle.rowFill(isHovered: isHovered))
             )
             .contentShape(Rectangle())
         }
@@ -412,6 +537,10 @@ private struct GeneralTab: View {
     let screenCaptureGranted: Bool
     let accessibilityGranted: Bool
     let onChooseFolder: () -> Void
+
+    private var permissionsGranted: Bool {
+        screenCaptureGranted && accessibilityGranted
+    }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -522,7 +651,7 @@ private struct GeneralTab: View {
 
             // System Permissions
             VStack(spacing: 0) {
-                if screenCaptureGranted && accessibilityGranted {
+                if permissionsGranted {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundColor(.green)
@@ -561,10 +690,8 @@ private struct GeneralTab: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
                     .stroke(
-                        (screenCaptureGranted && accessibilityGranted)
-                            ? Color(NSColor.separatorColor).opacity(0.4)
-                            : Color.orange.opacity(0.5),
-                        lineWidth: (screenCaptureGranted && accessibilityGranted) ? 0.5 : 1.0
+                        PreferencesStyle.permissionsBorderColor(granted: permissionsGranted),
+                        lineWidth: PreferencesStyle.permissionsBorderWidth(granted: permissionsGranted)
                     )
             )
         }
@@ -671,12 +798,7 @@ private struct CaptureTab: View {
 
 private struct ShortcutsTab: View {
     @ObservedObject var settings: AppSettings
-    let recordingTarget: PreferencesView.ShortcutTarget?
-    let onToggleRecording: (PreferencesView.ShortcutTarget) -> Void
-    let onClearShortcut: (PreferencesView.ShortcutTarget) -> Void
-    let onResetShortcut: (PreferencesView.ShortcutTarget) -> Void
-    let onClearAll: () -> Void
-    let onResetAll: () -> Void
+    @ObservedObject var recorder: ShortcutRecorder
 
     var body: some View {
         VStack(spacing: 12) {
@@ -695,37 +817,15 @@ private struct ShortcutsTab: View {
 
                         // Interactive Recorder Badge
                         Button(action: {
-                            onToggleRecording(target)
+                            recorder.toggle(target)
                         }) {
-                            HStack(spacing: 5) {
-                                if recordingTarget == target {
-                                    Circle()
-                                        .fill(Color.red)
-                                        .frame(width: 6, height: 6)
-                                    Text("Press keys...")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(.primary)
-                                } else {
-                                    let str = displayString(for: target)
-                                    Text(str)
-                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                        .foregroundColor(str == "None" ? .secondary : .primary)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(recordingTarget == target ? Color.accentColor.opacity(0.15) : Color(NSColor.controlColor))
-                            .cornerRadius(5)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .stroke(recordingTarget == target ? Color.accentColor : Color(NSColor.separatorColor).opacity(0.6), lineWidth: 0.8)
-                            )
+                            recorderBadge(for: target)
                         }
                         .buttonStyle(.plain)
 
                         // Clear/Remove Shortcut
                         Button(action: {
-                            onClearShortcut(target)
+                            recorder.clear(target)
                         }) {
                             Image(systemName: "xmark.circle")
                                 .font(.system(size: 12))
@@ -733,12 +833,12 @@ private struct ShortcutsTab: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!isAssigned(for: target))
-                        .opacity(isAssigned(for: target) ? 0.75 : 0.15)
+                        .opacity(PreferencesStyle.actionOpacity(enabled: isAssigned(for: target)))
                         .help("Clear shortcut")
 
                         // Reset to default
                         Button(action: {
-                            onResetShortcut(target)
+                            recorder.reset(target)
                         }) {
                             Image(systemName: "arrow.counterclockwise")
                                 .font(.system(size: 11))
@@ -746,7 +846,7 @@ private struct ShortcutsTab: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isDefault(for: target))
-                        .opacity(!isDefault(for: target) ? 0.75 : 0.15)
+                        .opacity(PreferencesStyle.actionOpacity(enabled: !isDefault(for: target)))
                         .help("Reset to default")
                     }
                     .padding(.horizontal, 14)
@@ -762,7 +862,7 @@ private struct ShortcutsTab: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(NSColor.separatorColor).opacity(0.4), lineWidth: 0.5))
 
             // Conflict Warning Banner
-            if settings.isHotkeyConflict, let msg = settings.hotkeyErrorMessage {
+            if let msg = settings.visibleHotkeyErrorMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
@@ -786,7 +886,7 @@ private struct ShortcutsTab: View {
                 Spacer()
 
                 Button("Reset All") {
-                    onResetAll()
+                    recorder.resetAll()
                 }
                 .font(.system(size: 11))
                 .buttonStyle(.link)
@@ -796,54 +896,42 @@ private struct ShortcutsTab: View {
         }
     }
 
-    private func displayString(for target: PreferencesView.ShortcutTarget) -> String {
-        switch target {
-        case .area: return settings.areaShortcutDisplayString
-        case .fullscreen: return settings.fullscreenShortcutDisplayString
-        case .repeatCapture: return settings.repeatShortcutDisplayString
-        case .ocr: return settings.ocrShortcutDisplayString
-        case .scrolling: return settings.scrollingShortcutDisplayString
-        case .ruler: return settings.rulerShortcutDisplayString
-        case .colorPicker: return settings.colorPickerShortcutDisplayString
+    private func recorderBadge(for target: PreferencesView.ShortcutTarget) -> some View {
+        let isRecording = recorder.target == target
+        return HStack(spacing: 5) {
+            if isRecording {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+                Text("Press keys...")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.primary)
+            } else {
+                let str = displayString(for: target)
+                Text(str)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundColor(PreferencesStyle.shortcutTextColor(str))
+            }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(PreferencesStyle.badgeBackground(isRecording: isRecording))
+        .cornerRadius(5)
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(PreferencesStyle.badgeStroke(isRecording: isRecording), lineWidth: 0.8)
+        )
+    }
+
+    private func displayString(for target: PreferencesView.ShortcutTarget) -> String {
+        settings.shortcutDisplayString(target.slot)
     }
 
     private func isAssigned(for target: PreferencesView.ShortcutTarget) -> Bool {
-        switch target {
-        case .area:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.hotkeyKeyCode, carbonMods: settings.hotkeyModifiers)
-        case .fullscreen:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.fullscreenShortcutKeyCode, carbonMods: settings.fullscreenShortcutModifiers)
-        case .repeatCapture:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.repeatShortcutKeyCode, carbonMods: settings.repeatShortcutModifiers)
-        case .ocr:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.ocrShortcutKeyCode, carbonMods: settings.ocrShortcutModifiers)
-        case .scrolling:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.scrollingShortcutKeyCode, carbonMods: settings.scrollingShortcutModifiers)
-        case .ruler:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.rulerShortcutKeyCode, carbonMods: settings.rulerShortcutModifiers)
-        case .colorPicker:
-            return KeyCodes.isShortcutAssigned(keyCode: settings.colorPickerShortcutKeyCode, carbonMods: settings.colorPickerShortcutModifiers)
-        }
+        settings.isShortcutAssigned(target.slot)
     }
 
     private func isDefault(for target: PreferencesView.ShortcutTarget) -> Bool {
-        let defaultMods = UInt32(cmdKey | shiftKey)
-        switch target {
-        case .area:
-            return settings.hotkeyKeyCode == UInt16(kVK_ANSI_4) && settings.hotkeyModifiers == defaultMods
-        case .fullscreen:
-            return settings.fullscreenShortcutKeyCode == UInt16(kVK_ANSI_2) && settings.fullscreenShortcutModifiers == defaultMods
-        case .repeatCapture:
-            return settings.repeatShortcutKeyCode == UInt16(kVK_ANSI_3) && settings.repeatShortcutModifiers == defaultMods
-        case .ocr:
-            return settings.ocrShortcutKeyCode == UInt16(kVK_ANSI_R) && settings.ocrShortcutModifiers == defaultMods
-        case .scrolling:
-            return settings.scrollingShortcutKeyCode == UInt16(kVK_ANSI_5) && settings.scrollingShortcutModifiers == defaultMods
-        case .ruler:
-            return settings.rulerShortcutKeyCode == UInt16(kVK_ANSI_M) && settings.rulerShortcutModifiers == defaultMods
-        case .colorPicker:
-            return settings.colorPickerShortcutKeyCode == UInt16(kVK_ANSI_C) && settings.colorPickerShortcutModifiers == defaultMods
-        }
+        settings.isDefaultShortcut(target.slot)
     }
 }
