@@ -141,38 +141,59 @@ public final class ModernToolbarButton: NSView {
         }
     }
 
-    private func updateVisuals() {
-        if isActive {
-            // Active state: Solid Apple system accent blue + pure white icon/text
-            layer?.backgroundColor = isHovered
-                ? NSColor(srgbRed: 0.10, green: 0.54, blue: 1.0, alpha: 1.0).cgColor
-                : NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.95).cgColor
-            layer?.borderColor = isSegment ? NSColor.clear.cgColor : resolvedCGColor(ImpactTheme.activeBorder)
-            layer?.borderWidth = isSegment ? 0.0 : 0.5
-            iconImageView.contentTintColor = .white
-            titleLabel.textColor = .white
-        } else if isPressed {
-            // Pressed state: Darker highlight
-            layer?.backgroundColor = resolvedCGColor(ImpactTheme.pressedFill)
-            layer?.borderColor = NSColor.clear.cgColor
-            layer?.borderWidth = 0.0
-            iconImageView.contentTintColor = ImpactTheme.toolbarForegroundStrong
-            titleLabel.textColor = ImpactTheme.toolbarForegroundStrong
-        } else if isHovered {
-            // Hover effect: highlight pill, stronger icon/text
-            layer?.backgroundColor = resolvedCGColor(ImpactTheme.hoverFill)
-            layer?.borderColor = isSegment ? NSColor.clear.cgColor : resolvedCGColor(ImpactTheme.hoverBorder)
-            layer?.borderWidth = isSegment ? 0.0 : 0.5
-            iconImageView.contentTintColor = ImpactTheme.toolbarForegroundStrong
-            titleLabel.textColor = ImpactTheme.toolbarForegroundStrong
-        } else {
-            // Normal state: transparent, soft icon/text
-            layer?.backgroundColor = NSColor.clear.cgColor
-            layer?.borderColor = NSColor.clear.cgColor
-            layer?.borderWidth = 0.0
-            iconImageView.contentTintColor = ImpactTheme.toolbarForeground
-            titleLabel.textColor = ImpactTheme.toolbarForeground
+    enum VisualState {
+        case active
+        case pressed
+        case hovered
+        case normal
+    }
+
+    /// Active wins over pressed, pressed over hovered
+    static func visualState(isActive: Bool, isPressed: Bool, isHovered: Bool) -> VisualState {
+        if isActive { return .active }
+        if isPressed { return .pressed }
+        return isHovered ? .hovered : .normal
+    }
+
+    struct Style {
+        let fill: CGColor
+        /// nil: no border
+        let border: CGColor?
+        let foreground: NSColor
+    }
+
+    func style(for state: VisualState) -> Style {
+        switch state {
+        case .active:
+            // Solid Apple system accent blue + pure white icon/text
+            return Style(fill: Self.activeFill(isHovered: isHovered), border: resolvedCGColor(ImpactTheme.activeBorder), foreground: .white)
+        case .pressed:
+            // Darker highlight
+            return Style(fill: resolvedCGColor(ImpactTheme.pressedFill), border: nil, foreground: ImpactTheme.toolbarForegroundStrong)
+        case .hovered:
+            // Highlight pill, stronger icon/text
+            return Style(fill: resolvedCGColor(ImpactTheme.hoverFill), border: resolvedCGColor(ImpactTheme.hoverBorder), foreground: ImpactTheme.toolbarForegroundStrong)
+        case .normal:
+            // Transparent, soft icon/text
+            return Style(fill: NSColor.clear.cgColor, border: nil, foreground: ImpactTheme.toolbarForeground)
         }
+    }
+
+    static func activeFill(isHovered: Bool) -> CGColor {
+        isHovered
+            ? NSColor(srgbRed: 0.10, green: 0.54, blue: 1.0, alpha: 1.0).cgColor
+            : NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.95).cgColor
+    }
+
+    private func updateVisuals() {
+        let current = style(for: Self.visualState(isActive: isActive, isPressed: isPressed, isHovered: isHovered))
+        // Segments never draw a border
+        let border = isSegment ? nil : current.border
+        layer?.backgroundColor = current.fill
+        layer?.borderColor = border ?? NSColor.clear.cgColor
+        layer?.borderWidth = border == nil ? 0.0 : 0.5
+        iconImageView.contentTintColor = current.foreground
+        titleLabel.textColor = current.foreground
     }
 
     override public func viewDidChangeEffectiveAppearance() {
@@ -290,13 +311,7 @@ public final class ModernColorButton: NSView {
 
     private func updateVisuals() {
         if isActive {
-            if hex.uppercased() == "#FF3B30" {
-                ringView.layer?.borderColor = NSColor(srgbRed: 1.0, green: 0.60, blue: 0.58, alpha: 0.95).cgColor
-            } else if hex.uppercased() == "#FFFFFF" {
-                ringView.layer?.borderColor = resolvedCGColor(ImpactTheme.whiteSwatchActiveRing)
-            } else {
-                ringView.layer?.borderColor = NSColor(hex: hex).withAlphaComponent(0.85).cgColor
-            }
+            ringView.layer?.borderColor = activeRingColor()
         } else if isHovered {
             ringView.layer?.borderColor = resolvedCGColor(ImpactTheme.swatchHoverRing)
         } else {
@@ -305,6 +320,15 @@ public final class ModernColorButton: NSView {
         // White and near-black swatches need an outline that contrasts with the popover in either mode
         if dotView.layer?.borderWidth ?? 0 > 0 {
             dotView.layer?.borderColor = resolvedCGColor(ImpactTheme.swatchBorder)
+        }
+    }
+
+    /// Ring around the active swatch: a lighter red for red, a contrasting ring for white, else the swatch color
+    func activeRingColor() -> CGColor {
+        switch hex.uppercased() {
+        case "#FF3B30": return NSColor(srgbRed: 1.0, green: 0.60, blue: 0.58, alpha: 0.95).cgColor
+        case "#FFFFFF": return resolvedCGColor(ImpactTheme.whiteSwatchActiveRing)
+        default: return NSColor(hex: hex).withAlphaComponent(0.85).cgColor
         }
     }
 
@@ -846,36 +870,7 @@ public final class EditorToolbarView: NSVisualEffectView {
         // button takes its place). Below the 562pt zoom cutoff the count stays capped at 8 so tools
         // never reappear when the zoom capsule hides.
         let totalCount = collapsibleToolDefinitions.count
-        let visibleCount: Int
-        if totalW >= 699.0 {
-            visibleCount = totalCount // All 13 tools visible, overflow button hidden
-        } else if totalW >= 666.0 {
-            visibleCount = 12 // Ruler in dropdown
-        } else if totalW >= 633.0 {
-            visibleCount = 11 // Ruler, Blur in dropdown
-        } else if totalW >= 600.0 {
-            visibleCount = 10 // Ruler, Blur, Highlighter in dropdown
-        } else if totalW >= 567.0 {
-            visibleCount = 9 // Ruler, Blur, Highlighter, Pen in dropdown, Text visible
-        } else if totalW >= 468.0 {
-            visibleCount = 8 // Text in dropdown, Callout visible (zoom capsule hidden below 562pt)
-        } else if totalW >= 435.0 {
-            visibleCount = 7 // Callout in dropdown, Counter visible
-        } else if totalW >= 402.0 {
-            visibleCount = 6
-        } else if totalW >= 369.0 {
-            visibleCount = 5
-        } else if totalW >= 336.0 {
-            visibleCount = 4
-        } else if totalW >= 303.0 {
-            visibleCount = 3
-        } else if totalW >= 270.0 {
-            visibleCount = 2
-        } else if totalW >= 237.0 {
-            visibleCount = 1
-        } else {
-            visibleCount = 0 // Below 237pt: only Select and the overflow button remain
-        }
+        let visibleCount = Self.visibleToolCount(forWidth: totalW, totalCount: totalCount)
 
         if visibleCount >= totalCount {
             for def in collapsibleToolDefinitions {
@@ -896,6 +891,31 @@ public final class EditorToolbarView: NSVisualEffectView {
         updateSelectedToolVisuals()
         updateColorReadoutVisibility()
         contentStackView?.layoutSubtreeIfNeeded()
+    }
+
+    /// Narrowest toolbar width showing each number of collapsible tools, below the all-tools width (699pt)
+    static let toolCountRungs: [(minWidth: CGFloat, count: Int)] = [
+        (666.0, 12), // Ruler in dropdown
+        (633.0, 11), // Ruler, Blur in dropdown
+        (600.0, 10), // Ruler, Blur, Highlighter in dropdown
+        (567.0, 9), // Ruler, Blur, Highlighter, Pen in dropdown, Text visible
+        (468.0, 8), // Text in dropdown, Callout visible (zoom capsule hidden below 562pt)
+        (435.0, 7), // Callout in dropdown, Counter visible
+        (402.0, 6),
+        (369.0, 5),
+        (336.0, 4),
+        (303.0, 3),
+        (270.0, 2),
+        (237.0, 1)
+    ]
+
+    /// How many collapsible tools fit a toolbar `width` wide (the rest go to the overflow menu)
+    static func visibleToolCount(forWidth width: CGFloat, totalCount: Int) -> Int {
+        if width >= 699.0 {
+            return totalCount // All 13 tools visible, overflow button hidden
+        }
+        // Below 237pt: only Select and the overflow button remain
+        return toolCountRungs.first { width >= $0.minWidth }?.count ?? 0
     }
 
     /// The color readout takes only space the spacer would leave empty: it gives way to tools and actions
@@ -976,12 +996,8 @@ public final class EditorToolbarView: NSVisualEffectView {
         let menu = NSMenu(title: "Tools")
         menu.autoenablesItems = false
 
-        for def in dropdownToolDefinitions {
-            // Do not repeat tools that are currently visible on the main toolbar
-            if let btn = toolButtons[def.type], !btn.isHidden {
-                continue
-            }
-
+        // Do not repeat tools that are currently visible on the main toolbar
+        for def in dropdownToolDefinitions where !isToolVisibleOnToolbar(def.type) {
             let item = NSMenuItem(
                 title: def.title,
                 action: #selector(overflowToolSelected(_:)),
@@ -990,23 +1006,24 @@ public final class EditorToolbarView: NSVisualEffectView {
             item.target = self
             item.representedObject = def.type.rawValue
             item.keyEquivalentModifierMask = def.shortcutModifiers
-
-            if let iconName = def.iconName {
-                let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-                item.image = NSImage(systemSymbolName: iconName, accessibilityDescription: def.title)?
-                    .withSymbolConfiguration(config)
-            } else if let custom = def.customImage {
-                item.image = custom
-            }
-
-            if canvasView?.document.activeTool == def.type {
-                item.state = .on
-            } else {
-                item.state = .off
-            }
+            item.image = Self.menuImage(for: def)
+            item.state = canvasView?.document.activeTool == def.type ? .on : .off
             menu.addItem(item)
         }
         return menu
+    }
+
+    func isToolVisibleOnToolbar(_ type: LayerType) -> Bool {
+        guard let btn = toolButtons[type] else { return false }
+        return !btn.isHidden
+    }
+
+    /// The tool's SF Symbol at menu size, else its custom image
+    static func menuImage(for def: ToolDefinition) -> NSImage? {
+        guard let iconName = def.iconName else { return def.customImage }
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        return NSImage(systemSymbolName: iconName, accessibilityDescription: def.title)?
+            .withSymbolConfiguration(config)
     }
 
     public func showOverflowMenu() {
@@ -1016,7 +1033,7 @@ public final class EditorToolbarView: NSVisualEffectView {
         menu.popUp(positioning: nil, at: location, in: overflowBtn)
     }
 
-    @objc private func overflowToolSelected(_ sender: NSMenuItem) {
+    @objc func overflowToolSelected(_ sender: NSMenuItem) {
         guard let rawValue = sender.representedObject as? String,
               let type = LayerType(rawValue: rawValue) else { return }
         canvasView?.document.activeTool = type
@@ -1121,19 +1138,12 @@ public final class EditorToolbarView: NSVisualEffectView {
         let selectedLayers = doc.getSelectedLayers()
         if !selectedLayers.isEmpty {
             // Only blur has no outline / color
-            let isBlurOnly = selectedLayers.allSatisfy { $0.type == .blur }
-            if isBlurOnly {
-                return false
-            }
-            return true
+            return !selectedLayers.allSatisfy { $0.type == .blur }
         }
 
         // When no annotation is selected:
         // Must show up only if a tool is selected (select is pointer/selection tool, blur has no outline)
-        if doc.activeTool == .select || doc.activeTool == .blur {
-            return false
-        }
-        return true
+        return doc.activeTool != .select && doc.activeTool != .blur
     }
 
     public func updateColorVisibility() {
@@ -1163,14 +1173,7 @@ public final class EditorToolbarView: NSVisualEffectView {
         popover.animates = true
 
         let popoutVC = ColorPopoutViewController()
-        let currentHex: String
-        let selected = canvasView?.document.getSelectedLayers() ?? []
-        if let first = selected.first, first.type != .blur {
-            currentHex = first.color
-        } else {
-            currentHex = canvasView?.document.activeColor ?? "#FF3B30"
-        }
-        popoutVC.selectedColor = currentHex
+        popoutVC.selectedColor = currentSwatchHex()
         popoutVC.onColorSelected = { [weak self, weak popover] hex in
             self?.applyPickedColor(hex)
             popover?.performClose(nil)
@@ -1181,37 +1184,52 @@ public final class EditorToolbarView: NSVisualEffectView {
         self.colorPopover = popover
     }
 
+    /// The swatch color: the first selected annotation's (unless it is a blur), else the active color
+    func currentSwatchHex() -> String {
+        let selected = canvasView?.document.getSelectedLayers() ?? []
+        if let first = selected.first, first.type != .blur {
+            return first.color
+        }
+        return canvasView?.document.activeColor ?? "#FF3B30"
+    }
+
     /// Applies a swatch: sets the active color and recolors the selection as one undo step
     func applyPickedColor(_ hex: String) {
         self.canvasView?.document.activeColor = hex
         self.singleColorButton?.updateColor(hex: hex)
-        if let doc = self.canvasView?.document {
-            let selected = doc.getSelectedLayers()
-            // Picking the color the selection already has changes nothing: no undo step
-            let recolorable = selected.filter { $0.type != .blur }
-            if !recolorable.isEmpty && recolorable.allSatisfy({ $0.color == hex }) {
-                return
-            }
-            if !selected.isEmpty {
-                // A recolor during a callout editing session folds into the session's undo step
-                if self.canvasView?.isEditingCallout != true {
-                    doc.saveSnapshot()
-                }
-                for layer in selected {
-                    if layer.type != .blur {
-                        layer.color = hex
-                    }
-                }
-                self.canvasView?.syncCalloutEditorAppearance()
-                doc.onNeedsDisplay?()
-            } else if doc.activeTool == .spotlight {
-                if let spotlight = doc.layers.first(where: { ($0 as? FilterLayer)?.filterMode == .spotlight }) {
-                    doc.saveSnapshot()
-                    spotlight.color = hex
-                    doc.onNeedsDisplay?()
-                }
-            }
+        guard let doc = self.canvasView?.document else { return }
+        let selected = doc.getSelectedLayers()
+        if selected.isEmpty {
+            recolorSpotlight(in: doc, to: hex)
+        } else {
+            recolorSelection(selected, in: doc, to: hex)
         }
+    }
+
+    private func recolorSelection(_ selected: [AnnotationLayer], in doc: EditorDocument, to hex: String) {
+        // Picking the color the selection already has changes nothing: no undo step
+        let recolorable = selected.filter { $0.type != .blur }
+        if !recolorable.isEmpty && recolorable.allSatisfy({ $0.color == hex }) {
+            return
+        }
+        // A recolor during a callout editing session folds into the session's undo step
+        if self.canvasView?.isEditingCallout != true {
+            doc.saveSnapshot()
+        }
+        for layer in recolorable {
+            layer.color = hex
+        }
+        self.canvasView?.syncCalloutEditorAppearance()
+        doc.onNeedsDisplay?()
+    }
+
+    /// With nothing selected and the Spotlight tool active, the swatch recolors the spotlight overlay
+    private func recolorSpotlight(in doc: EditorDocument, to hex: String) {
+        guard doc.activeTool == .spotlight,
+              let spotlight = doc.layers.first(where: { ($0 as? FilterLayer)?.filterMode == .spotlight }) else { return }
+        doc.saveSnapshot()
+        spotlight.color = hex
+        doc.onNeedsDisplay?()
     }
 
     public func updateSelectedToolVisuals() {
@@ -1219,28 +1237,19 @@ public final class EditorToolbarView: NSVisualEffectView {
         for (type, btn) in toolButtons {
             btn.isActive = (type == current)
         }
-        if current == .select {
-            overflowButton?.isActive = false
-        } else if let btn = toolButtons[current] {
-            overflowButton?.isActive = btn.isHidden
-        } else if dropdownToolDefinitions.contains(where: { $0.type == current }) {
-            overflowButton?.isActive = true
-        } else {
-            overflowButton?.isActive = false
-        }
+        overflowButton?.isActive = overflowHighlights(current)
         updateSelectedColorVisuals()
     }
 
+    /// The overflow button shows the active tool when that tool lives in its menu (hidden from the toolbar)
+    func overflowHighlights(_ tool: LayerType) -> Bool {
+        if tool == .select { return false }
+        if let btn = toolButtons[tool] { return btn.isHidden }
+        return dropdownToolDefinitions.contains { $0.type == tool }
+    }
+
     public func updateSelectedColorVisuals() {
-        let doc = canvasView?.document
-        let selectedLayers = doc?.getSelectedLayers() ?? []
-        let currentHex: String
-        if let first = selectedLayers.first, first.type != .blur {
-            currentHex = first.color.uppercased()
-        } else {
-            currentHex = doc?.activeColor.uppercased() ?? "#FF3B30"
-        }
-        singleColorButton?.updateColor(hex: currentHex)
+        singleColorButton?.updateColor(hex: currentSwatchHex().uppercased())
         updateColorVisibility()
     }
 
